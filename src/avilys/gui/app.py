@@ -217,7 +217,7 @@ class MainWindow(QMainWindow):
         header.setHighlightSections(False)
         header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, width in zip(range(1, 9), (84, 180, 150, 96, 88, 92, 64, 88)):
+        for col, width in zip(range(1, 9), (84, 180, 150, 96, 88, 124, 64, 88)):  # Seeds/Peers: "0 (76) / 0 (0)"
             header.resizeSection(col, width)
         self.table.doubleClicked.connect(self._toggle_row)
 

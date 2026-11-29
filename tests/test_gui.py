@@ -19,7 +19,7 @@ from PySide6.QtCore import Qt  # noqa: E402
 
 from avilys.engine import Config  # noqa: E402
 from avilys.gui.app import MainWindow, make_app  # noqa: E402
-from avilys.gui.models import COUNT_ROLE, category  # noqa: E402
+from avilys.gui.models import COUNT_ROLE, TorrentModel, category  # noqa: E402
 from test_engine import engine, make_torrent  # noqa: E402
 
 
@@ -364,6 +364,10 @@ def test_peers_flags_pieces_and_speed_graph(tmp_path):
     spin(app, has_peer, [seeder])
     cell = win.details.peers.item(0, 0)
     assert cell.text() == "Lithuania" and not cell.icon().isNull()
+    # Once the handshake is done, the seeder counts as a connected seed
+    spin(app, lambda: (win.refresh(), win.details.tabText(2) == "Peers (1)")[1], [seeder])
+    assert win.proxy.index(0, TorrentModel.SEEDS_PEERS).data() == "1 / 0"
+    assert win.details.peers.item(0, 2).text() != "Connecting…"
 
     win.details.setCurrentWidget(win.details.pieces_page)
     win.details.refresh()
@@ -814,7 +818,8 @@ def test_update_check_follows_the_setting(tmp_path):
 
 def test_peers_still_connecting_are_not_called_plaintext(tmp_path):
     """A connection still being set up has no encryption yet. It must not show
-    as "Plaintext", which looks like encryption is being ignored."""
+    as "Plaintext", which looks like encryption is being ignored. Nor is it a
+    peer yet: it isn't counted as one, and what it has isn't known."""
     import socket
     import threading
 
@@ -832,16 +837,65 @@ def test_peers_still_connecting_are_not_called_plaintext(tmp_path):
     win.add_sources([str(tfile)])
     spin(app, lambda: win.engine.handles)
     (h,) = win.engine.handles.values()
-    h.connect_peer(("127.0.0.1", silent.getsockname()[1]))
+    # As if remembered from the last run: libtorrent tries those first after a restart
+    h.connect_peer(("127.0.0.1", silent.getsockname()[1]), int(lt.peer_info.resume_data))
     spin(app, lambda: (win.refresh(), win.model.rowCount() == 1)[1])  # the table has caught up
     win.table.selectRow(0)
     win.details.setCurrentWidget(win.details.peers)
     spin(app, lambda: (win.refresh(), win.details.peers.rowCount() == 1)[1])
-    row = {win.details.peers.horizontalHeaderItem(c).text(): win.details.peers.item(0, c).text()
-           for c in range(win.details.peers.columnCount())}
-    assert row["Encryption"] == "–" and row["Client"] == "Connecting…"
+    cells = {win.details.peers.horizontalHeaderItem(c).text(): win.details.peers.item(0, c)
+             for c in range(win.details.peers.columnCount())}
+    row = {name: cell.text() for name, cell in cells.items()}
+    assert row["Encryption"] == "–" and row["Client"] == "Connecting…" and row["Has"] == "–"
+    assert row["Source"] == "Saved"
+    assert cells["Source"].toolTip() == "Remembered from the last time Avilys ran"
+
+    # Counted as an attempt, not as a peer
+    assert win.details.tabText(2) == "Peers (0, trying 1)"
+    cell = win.proxy.index(0, TorrentModel.SEEDS_PEERS)
+    assert cell.data() == "0 / 0"
+    assert cell.data(Qt.ToolTipRole).endswith("Trying to connect to 1 more.")
+    win.details.setCurrentWidget(win.details.general)
+    win.details.refresh()
+    assert win.details.fields["Connections"].text() == "0 (0 seeds) · trying 1 more"
     win.quit()
     silent.close()
+
+
+def test_seeds_peers_column_shows_the_swarm(tmp_path):
+    """Next to the peers we're connected to, the column shows in brackets how
+    many seeds and peers the tracker reports. With every one of them a seed,
+    "0 (0)" peers says at a glance why nothing is uploading."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Tracker(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = lt.bencode({"interval": 1800, "complete": 76, "incomplete": 0, "peers": b""})
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    tracker = HTTPServer(("127.0.0.1", 0), Tracker)
+    threading.Thread(target=tracker.serve_forever, daemon=True).start()
+    app = make_app([])
+    (tmp_path / "src").mkdir()
+    tfile = make_torrent(tmp_path / "src", tmp_path / "t.torrent", size=64 * 1024)
+    win = MainWindow(gui_config(tmp_path))
+    win.add_sources([str(tfile)])
+    spin(app, lambda: win.engine.handles)
+    (h,) = win.engine.handles.values()
+    win.engine.add_tracker(h, f"http://127.0.0.1:{tracker.server_address[1]}/announce")
+    cell = lambda: win.proxy.index(0, TorrentModel.SEEDS_PEERS).data()  # noqa: E731
+    spin(app, lambda: (win.refresh(), win.model.rowCount() == 1 and cell() == "0 (76) / 0 (0)")[1])
+    assert "In brackets" in win.proxy.index(0, TorrentModel.SEEDS_PEERS).data(Qt.ToolTipRole)
+    win.quit()
+    tracker.shutdown()
+    tracker.server_close()
 
 
 def test_names_from_torrents_are_shown_as_text_not_html(tmp_path, monkeypatch):

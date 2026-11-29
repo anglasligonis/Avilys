@@ -104,6 +104,36 @@ class Config:
 # Not exported by the 2.0 Python bindings (peer_info::utp_socket is bit 17).
 UTP_SOCKET = 1 << 17
 
+# A connection still being set up: the network connection, or the BitTorrent
+# handshake after it. Nothing is known about the other side yet.
+PENDING = int(lt.peer_info.connecting) | int(lt.peer_info.handshake)
+
+
+def peer_counts(st: lt.torrent_status) -> tuple[int, int, int]:
+    """(connected seeds, other connected peers, connections still being set up).
+
+    libtorrent's num_peers leaves out connections that are still connecting,
+    but counts those in the middle of their handshake, which aren't peers yet
+    either: a peer that accepts the connection and never answers stays there
+    until it times out. So the peer list is asked for, but only when
+    num_peers says someone may be connected."""
+    if st.num_peers == 0:
+        return 0, 0, st.num_connections
+    try:
+        peers = st.handle.get_peer_info()
+    except RuntimeError:  # removed meanwhile
+        return 0, 0, 0
+    seeds = others = trying = 0
+    for p in peers:
+        flags = int(p.flags)
+        if flags & PENDING:
+            trying += 1
+        elif flags & int(lt.peer_info.seed):
+            seeds += 1
+        else:
+            others += 1
+    return seeds, others, trying
+
 DHT_NODES_METRIC = lt.find_metric_idx("dht.dht_nodes")
 # The start of our peer id ("-LT20F0-"): it names the client and its version.
 FINGERPRINT = lt.default_settings().get("peer_fingerprint", "-LT2000-")

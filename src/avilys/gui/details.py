@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import display
-from ..engine import UTP_SOCKET, share_ratio
+from ..engine import PENDING, UTP_SOCKET, peer_counts, share_ratio
 from ..i18n import N_, num, tr, trn
 from . import files
 from .add_dialog import display_path, real_files
@@ -54,7 +54,7 @@ def make_table(headers: list[str], right_cols: set[int] = frozenset(), stretch: 
 
 
 def fill(table: QTableWidget, rows: list[tuple]) -> None:
-    """Update a table in place. A cell is text, or (text, icon)."""
+    """Update a table in place. A cell is text, (text, icon) or (text, icon, tooltip)."""
     table.setRowCount(len(rows))
     for r, row in enumerate(rows):
         for c, value in enumerate(row):
@@ -64,13 +64,16 @@ def fill(table: QTableWidget, rows: list[tuple]) -> None:
                 if c in table.right_cols:
                     item.setTextAlignment(RIGHT)
                 table.setItem(r, c, item)
-            icon = None
+            icon, tip = None, ""
             if isinstance(value, tuple):
-                value, icon = value
+                value, icon, *rest = value
+                tip = rest[0] if rest else ""
             text = str(value)
             if item.text() != text:
                 item.setText(text)
                 item.setIcon(icon or QIcon())
+            if item.toolTip() != tip:
+                item.setToolTip(tip)
 
 
 def duration(secs) -> str:
@@ -209,8 +212,9 @@ class DetailPane(QTabWidget):
         if page is self.speed:
             return  # the window feeds the graph
         st = h.status(lt.status_flags_t.query_pieces) if page is self.pieces_page else h.status()
+        seeds, others, trying = peer_counts(st)
         if page is self.general:
-            self._general(h, st)
+            self._general(h, st, seeds, others, trying)
         elif page is self.files:
             self._files(h, st)
         elif page is self.peers:
@@ -219,9 +223,11 @@ class DetailPane(QTabWidget):
             self._trackers(h)
         elif page is self.pieces_page:
             self._pieces(h, st)
-        self.setTabText(2, tr("Peers ({n})", n=st.num_peers))
+        # Only peers really connected count; attempts are listed after them
+        self.setTabText(2, tr("Peers ({n}, trying {trying})", n=seeds + others, trying=trying) if trying
+                        else tr("Peers ({n})", n=seeds + others))
 
-    def _general(self, h, st) -> None:
+    def _general(self, h, st, seeds: int, others: int, trying: int) -> None:
         ti = h.torrent_file() if st.has_metadata else None
         f = self.fields
         problem = self.engine.error_text(st)
@@ -243,8 +249,8 @@ class DetailPane(QTabWidget):
         f["Ratio"].setText(num(share_ratio(st), 2))
         f["Availability"].setText(num(st.distributed_copies, 2) if st.distributed_copies >= 0 else "–")
         f["Pieces"].setText(f"{st.num_pieces} / {ti.num_pieces()} × {display.size(ti.piece_length())}" if ti else "–")
-        f["Connections"].setText(trn("{total} ({n} seed)", "{total} ({n} seeds)", st.num_seeds,
-                                     total=st.num_connections))
+        f["Connections"].setText(trn("{total} ({n} seed)", "{total} ({n} seeds)", seeds, total=seeds + others)
+                                 + (" · " + tr("trying {n} more", n=trying) if trying else ""))
         f["Added"].setText(time.strftime("%Y-%m-%d %H:%M", time.localtime(st.added_time)) if st.added_time else "–")
         f["Active for"].setText(duration(st.active_duration))
         f["Seeding for"].setText(duration(st.seeding_duration))
@@ -337,11 +343,12 @@ class DetailPane(QTabWidget):
 
     def _peers(self, h) -> None:
         rows = []
-        for p in sorted(h.get_peer_info(), key=lambda p: -p.payload_down_speed):
+        # Connected peers first, fastest at the top; attempts still under way after them
+        for p in sorted(h.get_peer_info(), key=lambda p: (bool(int(p.flags) & PENDING), -p.payload_down_speed)):
             flags = int(p.flags)
             # Still connecting: nothing is agreed yet, encryption included. With
             # encryption required, a peer that refuses it never gets past here.
-            pending = bool(flags & (int(lt.peer_info.connecting) | int(lt.peer_info.handshake)))
+            pending = bool(flags & PENDING)
             if pending:
                 enc = "–"
             elif flags & int(lt.peer_info.rc4_encrypted):
@@ -351,13 +358,16 @@ class DetailPane(QTabWidget):
             else:
                 enc = tr("Plaintext")
             src = ", ".join(tr(name) for bit, name in SOURCES if int(p.source) & int(bit)) or tr("Incoming")
+            if int(p.source) & int(lt.peer_info.resume_data):
+                src = (src, None, tr("Remembered from the last time Avilys ran"))
             client = p.client.decode(errors="replace") if isinstance(p.client, bytes) else p.client
             if pending:
                 client = tr("Connecting…")
             rows.append((
                 self.country_cell(p.ip[0]), f"{p.ip[0]}:{p.ip[1]}", client or "?",
                 "µTP" if flags & UTP_SOCKET else "TCP", enc, src,
-                f"{p.progress * 100:.0f}%", dash_rate(p.payload_down_speed), dash_rate(p.payload_up_speed),
+                "–" if pending else f"{p.progress * 100:.0f}%",  # not known until the handshake
+                dash_rate(p.payload_down_speed), dash_rate(p.payload_up_speed),
             ))
         fill(self.peers, rows)
 
