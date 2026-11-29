@@ -242,6 +242,12 @@ STRINGS = {
     "Magnet link": "Magnet nuoroda",
     "Copy": "Kopijuoti",
     "Peers ({n})": "Siuntėjai ({n})",
+    "Peers ({n}, trying {trying})": "Siuntėjai ({n}, bandoma {trying})",
+    "trying {n} more": "bandoma dar {n}",
+    "Remembered from the last time Avilys ran": "Įsimintas nuo ankstesnio Avilio paleidimo",
+    "Seeds / other peers you're connected to. In brackets: how many the tracker reports in the whole swarm.":
+        "Skleidėjai / kiti siuntėjai, prie kurių prisijungta. Skliausteliuose – kiek jų visame spiečiuje nurodo seklys.",
+    "Trying to connect to {n} more.": "Bandoma prisijungti dar prie {n}.",
     "{size} (all time {total})": "{size} (iš viso {total})",
     "{total} ({n} seeds)": ["{total} ({n} skleidėjas)", "{total} ({n} skleidėjai)", "{total} ({n} skleidėjų)"],
     "Open": "Atverti",

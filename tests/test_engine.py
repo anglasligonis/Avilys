@@ -228,7 +228,10 @@ def test_removing_a_torrent_leaves_no_empty_folders(tmp_path):
     src.mkdir()
     tfile = make_torrent(src, tmp_path / "t.torrent", size=64 * 1024)
     key = eng.add(str(tfile))
-    wait_for(eng, lambda: key in eng.handles)
+    # Started, not just added: a recheck asked for before that is dropped
+    wait_for(eng, lambda: key in eng.handles
+             and eng.handles[key].status().state == lt.torrent_status.states.downloading
+             and not eng.handles[key].status().flags & lt.torrent_flags.paused)
     h = eng.handles[key]
     (Path(h.status().save_path) / "payload.bin").write_bytes((src / "payload.bin").read_bytes())
     h.force_recheck()
