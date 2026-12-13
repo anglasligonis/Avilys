@@ -10,7 +10,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter
 from PySide6.QtWidgets import QStyle, QStyledItemDelegate
 
 from .. import display
-from ..engine import error_text, has_error, is_stopped, share_ratio
+from ..engine import error_text, has_error, is_stopped, peer_counts, share_ratio
 from ..i18n import N_, num, tr
 from . import icons, theme
 from .widgets import plain_text
@@ -44,7 +44,7 @@ FILTERS = {
 }
 FILTER_ICONS = {"All": "all", "Downloading": "downloading", "Seeding": "seeding", "Paused": "paused",
                 "Fetching metadata": "magnet", "Errors": "error"}
-PLACEHOLDERS = {"–", "?", "0 / 0"}  # drawn faint so real numbers stand out
+PLACEHOLDERS = {"–", "?", "0 / 0", "0 (0) / 0 (0)"}  # drawn faint so real numbers stand out
 
 S = lt.torrent_status.states
 
@@ -69,6 +69,12 @@ def key(st: lt.torrent_status) -> str:
     return str(st.info_hashes.get_best())
 
 
+def swarm(connected: int, known: int) -> str:
+    """'3 (76)': connected to 3, and the tracker knows of 76 in the whole swarm.
+    known is -1 when no tracker has said."""
+    return f"{connected} ({known})" if known >= 0 else str(connected)
+
+
 def dash(text: str) -> str:
     return "–" if text in ("-", "done") else text
 
@@ -81,13 +87,14 @@ LABEL_ROLE = Qt.UserRole + 5  # the torrent's label, "" for none
 class TorrentModel(QAbstractTableModel):
     COLUMNS = [N_("Name"), N_("Size"), N_("Progress"), N_("Status"), N_("Down"), N_("Up"),
                N_("Seeds/Peers"), N_("Ratio"), N_("ETA")]
-    PROGRESS, STATUS = 2, 3
+    PROGRESS, STATUS, SEEDS_PEERS = 2, 3, 6
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._keys: list[str] = []
         self._status: dict[str, lt.torrent_status] = {}
         self._kinds: dict[str, str] = {}  # torrent -> its icon (see icons.file_kind)
+        self._counts: dict[str, tuple[int, int, int]] = {}  # torrent -> engine.peer_counts()
         # status -> why it stopped; the window plugs in the engine's
         self.explain: Callable[[lt.torrent_status], str] = error_text
         self.labels: dict[str, str] = {}  # key -> label; the window plugs in the engine's
@@ -110,6 +117,7 @@ class TorrentModel(QAbstractTableModel):
         self._status.update(fresh)
         for k in set(self._kinds) - set(fresh):
             del self._kinds[k]
+        self._counts = {k: peer_counts(st) for k, st in fresh.items()}
         for k, st in fresh.items():
             if self._kinds.get(k, "magnet") == "magnet":  # once known, a torrent's files don't change
                 self._kinds[k] = self._kind(st)
@@ -156,6 +164,7 @@ class TorrentModel(QAbstractTableModel):
         st = self._status[self._keys[index.row()]]
         col = index.column()
         cat = category(st)
+        seeds, others, trying = self._counts.get(key(st), (0, 0, 0))
         if role == STATUS_ROLE:
             return st
         if role == LABEL_ROLE:
@@ -170,7 +179,7 @@ class TorrentModel(QAbstractTableModel):
                 tr(cat),
                 "–" if stopped else dash(display.rate(st.download_payload_rate)),
                 "–" if stopped else dash(display.rate(st.upload_payload_rate)),
-                f"{st.num_seeds} / {st.num_peers}",
+                f"{swarm(seeds, st.num_complete)} / {swarm(others, st.num_incomplete)}",
                 num(share_ratio(st), 2),
                 "–" if cat in ("Paused", "Seeding", "Finished", "Error") else dash(display.eta(st)),
             ][col]
@@ -179,7 +188,7 @@ class TorrentModel(QAbstractTableModel):
             eta = left / st.download_payload_rate if st.download_payload_rate > 0 else float("inf")
             return [
                 (st.name or "").lower(), st.total_wanted, st.progress, cat,
-                st.download_payload_rate, st.upload_payload_rate, st.num_peers,
+                st.download_payload_rate, st.upload_payload_rate, seeds + others,
                 share_ratio(st), eta,
             ][col]
         if role == Qt.DecorationRole and col == 0:
@@ -196,6 +205,10 @@ class TorrentModel(QAbstractTableModel):
             return plain_text(f"{st.name}\n{self.explain(st)}")
         if role == Qt.ToolTipRole and col == 0:
             return plain_text(st.name)
+        if role == Qt.ToolTipRole and col == self.SEEDS_PEERS:
+            tip = tr("Seeds / other peers you're connected to. "
+                     "In brackets: how many the tracker reports in the whole swarm.")
+            return tip + ("\n" + tr("Trying to connect to {n} more.", n=trying) if trying else "")
         return None
 
 
