@@ -6,22 +6,39 @@ import dataclasses
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QTime, QUrl, Qt
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt, QTime, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox, QTabWidget,
-    QTimeEdit, QVBoxLayout, QWidget,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QTabWidget,
+    QTimeEdit,
+    QVBoxLayout,
+    QWidget,
 )
 
 from ..config import listen_on, port_of
-from . import associations, autostart
 from ..engine import Config
 from ..i18n import LANGUAGES, N_, tr, trn
 from ..net import AdapterNotConnected
+from . import associations, autostart
 
 THEME_LABELS = [("system", N_("Same as system")), ("light", N_("Light")), ("dark", N_("Dark"))]
 
+PROXY_LABELS = [("none", N_("None")), ("socks5", N_("SOCKS5")), ("http", N_("HTTP"))]
 ENCRYPTION_LABELS = [
     ("prefer", N_("Prefer encrypted (accept both)")),
     ("require", N_("Require encryption")),
@@ -78,7 +95,8 @@ def adapter_address(interface: str | None) -> str | None:
             if wanted in texts:
                 return wanted
             continue
-        v4 = [t for ip, t in zip(ips, texts) if ip.protocol() == QAbstractSocket.NetworkLayerProtocol.IPv4Protocol]
+        ipv4 = QAbstractSocket.NetworkLayerProtocol.IPv4Protocol
+        v4 = [t for ip, t in zip(ips, texts, strict=True) if ip.protocol() == ipv4]
         if v4 or texts:
             return (v4 or texts)[0]
     raise AdapterNotConnected(tr("network adapter {name} isn't connected", name=interface))
@@ -223,6 +241,9 @@ class SettingsDialog(QDialog):
         button_row.addStretch(1)
         dl.addLayout(button_row)
         self.refresh_default_status()
+        self.on_finish = QLineEdit(cfg.on_finish)
+        self.on_finish.setPlaceholderText(tr("No command"))
+        self.on_finish.setAccessibleName(tr("Command to run when a download finishes"))
         tabs.addTab(page(
             (tr("Save new downloads to"), folder_row(self.save_path, self, tr("Save downloads to"))),
             (tr("Unfinished"), self.incomplete_on),
@@ -231,6 +252,10 @@ class SettingsDialog(QDialog):
             (tr("Watch folder"), self.watch_on),
             ("", folder_row(self.watch_dir, self, tr("Watch folder"))),
             ("", hint(tr("Added files are renamed to .torrent.added, so each one is picked up once."))),
+            (tr("When finished, run"), self.on_finish),
+            ("", hint(tr("%N name, %F the downloaded file or folder, %D the folder it is in, "
+                         "%I info-hash, %L label. Each stays one argument; no shell is used, so "
+                         "for pipes or redirection run a script."))),
             (tr("Adding"), self.confirm_add),
             (tr("Window"), self.close_to_tray),
             ("", self.autostart),
@@ -267,11 +292,18 @@ class SettingsDialog(QDialog):
         self.lsd.setChecked(cfg.lsd)
         self.port_mapping = QCheckBox(tr("Open the port on my router (UPnP / NAT-PMP)"))
         self.port_mapping.setChecked(cfg.port_mapping)
+        self._build_proxy(cfg)
         tabs.addTab(page(
             (tr("Listening port"), self.port),
             (tr("Network"), self.interface),
             ("", hint(tr("Pick your VPN here to use only that connection. If it disconnects, "
                          "transfers stop instead of continuing over your normal connection."))),
+            (tr("Proxy"), self.proxy_row),
+            (tr("Sign-in"), self.proxy_sign_in),
+            ("", self.proxy_peers),
+            ("", hint(tr("Trackers always go through the proxy. An HTTP proxy carries only TCP, so DHT, "
+                         "µTP and UDP trackers don't use it. The password is saved unencrypted "
+                         "in Avilys's settings file."))),
             (tr("Encryption"), self.encryption),
             ("", self.dht), ("", self.utp), ("", self.lsd), ("", self.port_mapping),
         ), tr("Connection"))
@@ -422,6 +454,44 @@ class SettingsDialog(QDialog):
         except OSError as e:
             QMessageBox.warning(self, tr("Start with the system"), tr("Couldn't change this: {error}", error=e))
 
+    def _build_proxy(self, cfg: Config) -> None:
+        self.proxy_type = QComboBox()
+        for value, label in PROXY_LABELS:
+            self.proxy_type.addItem(tr(label), value)
+        self.proxy_type.setCurrentIndex(max(self.proxy_type.findData(cfg.proxy_type), 0))
+        self.proxy_host = QLineEdit(cfg.proxy_host)
+        self.proxy_host.setPlaceholderText(tr("address"))
+        self.proxy_port = QSpinBox()
+        self.proxy_port.setRange(1, 65535)
+        self.proxy_port.setValue(cfg.proxy_port)
+        self.proxy_user = QLineEdit(cfg.proxy_user)
+        self.proxy_user.setPlaceholderText(tr("user name (optional)"))
+        self.proxy_password = QLineEdit(cfg.proxy_password)
+        self.proxy_password.setPlaceholderText(tr("password"))
+        self.proxy_password.setEchoMode(QLineEdit.Password)
+        self.proxy_peers = QCheckBox(tr("Connect to peers through the proxy too"))
+        self.proxy_peers.setChecked(cfg.proxy_peers)
+        self.proxy_row = QWidget()
+        row = QHBoxLayout(self.proxy_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.proxy_type)
+        row.addWidget(self.proxy_host, 1)
+        row.addWidget(QLabel(":"))
+        row.addWidget(self.proxy_port)
+        self.proxy_sign_in = QWidget()
+        row = QHBoxLayout(self.proxy_sign_in)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.proxy_user, 1)
+        row.addWidget(self.proxy_password, 1)
+
+        def follow(_=None) -> None:
+            on = self.proxy_type.currentData() != "none"
+            for w in (self.proxy_host, self.proxy_port, self.proxy_user, self.proxy_password, self.proxy_peers):
+                w.setEnabled(on)
+
+        self.proxy_type.currentIndexChanged.connect(follow)
+        follow()
+
     @staticmethod
     def _pair(check: QCheckBox, box) -> QWidget:
         w = QWidget()
@@ -444,6 +514,7 @@ class SettingsDialog(QDialog):
             check_updates=self.check_updates.isChecked(),
             watch_dir=Path(watch).expanduser() if self.watch_on.isChecked() and watch else None,
             confirm_add=self.confirm_add.isChecked(),
+            on_finish=self.on_finish.text().strip(),
             close_to_tray=self.close_to_tray.isChecked(),
             theme=self.theme.currentData(),
             language=self.language.currentData(),
@@ -468,6 +539,12 @@ class SettingsDialog(QDialog):
             seed_hours=self.hours.value() if self.stop_after.isChecked() else None,
             blocklist=Path(block).expanduser() if block else None,
             anonymous=self.anonymous.isChecked(),
+            proxy_type=self.proxy_type.currentData(),
+            proxy_host=self.proxy_host.text().strip(),
+            proxy_port=self.proxy_port.value(),
+            proxy_user=self.proxy_user.text(),
+            proxy_password=self.proxy_password.text(),
+            proxy_peers=self.proxy_peers.isChecked(),
             allow_local_network=self.allow_local_network.isChecked(),
             peer_countries=self.peer_countries.isChecked(),
         )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import libtorrent as lt
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRectF, QSize, QSortFilterProxyModel, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter
@@ -73,6 +75,7 @@ def dash(text: str) -> str:
 
 SORT_ROLE = Qt.UserRole + 1
 STATUS_ROLE = Qt.UserRole + 2  # the raw torrent_status
+LABEL_ROLE = Qt.UserRole + 5  # the torrent's label, "" for none
 
 
 class TorrentModel(QAbstractTableModel):
@@ -85,7 +88,9 @@ class TorrentModel(QAbstractTableModel):
         self._keys: list[str] = []
         self._status: dict[str, lt.torrent_status] = {}
         self._kinds: dict[str, str] = {}  # torrent -> its icon (see icons.file_kind)
-        self.explain = error_text  # status -> why it stopped; the window plugs in the engine's
+        # status -> why it stopped; the window plugs in the engine's
+        self.explain: Callable[[lt.torrent_status], str] = error_text
+        self.labels: dict[str, str] = {}  # key -> label; the window plugs in the engine's
 
     # -- updating, keeping row identity so selection survives refreshes --
     def update(self, statuses: list[lt.torrent_status]) -> None:
@@ -118,10 +123,10 @@ class TorrentModel(QAbstractTableModel):
         return [self._status[k] for k in self._keys]
 
     # -- Qt model API ----------------------------------------------------
-    def rowCount(self, parent=QModelIndex()):
+    def rowCount(self, parent=QModelIndex()):  # noqa: B008 (Qt's own signature)
         return 0 if parent.isValid() else len(self._keys)
 
-    def columnCount(self, parent=QModelIndex()):
+    def columnCount(self, parent=QModelIndex()):  # noqa: B008
         return len(self.COLUMNS)
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
@@ -153,6 +158,8 @@ class TorrentModel(QAbstractTableModel):
         cat = category(st)
         if role == STATUS_ROLE:
             return st
+        if role == LABEL_ROLE:
+            return self.labels.get(key(st), "")
         if role == Qt.DisplayRole:
             size = display.size(st.total_wanted) if st.has_metadata else "?"
             stopped = cat in ("Paused", "Queued", "Error")  # libtorrent's rates take a moment to fall to 0
@@ -196,17 +203,24 @@ class FilterProxy(QSortFilterProxyModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.categories: set[str] | None = None
+        self.label: str | None = None  # None: any label; "": torrents without one
         self.setSortRole(SORT_ROLE)
         self.setFilterCaseSensitivity(Qt.CaseInsensitive)
         self.setFilterKeyColumn(0)
 
     def set_categories(self, cats: set[str] | None) -> None:
+        self._refilter(lambda: setattr(self, "categories", cats))
+
+    def set_label(self, label: str | None) -> None:
+        self._refilter(lambda: setattr(self, "label", label))
+
+    def _refilter(self, change) -> None:
         if hasattr(self, "beginFilterChange"):  # Qt 6.10+
             self.beginFilterChange()
-            self.categories = cats
+            change()
             self.endFilterChange()
         else:
-            self.categories = cats
+            change()
             self.invalidateFilter()
 
     def filterAcceptsRow(self, row, parent):
@@ -214,6 +228,8 @@ class FilterProxy(QSortFilterProxyModel):
             st = self.sourceModel().index(row, 3, parent).data(STATUS_ROLE)
             if st is None or category(st) not in self.categories:
                 return False
+        if self.label is not None and self.sourceModel().index(row, 0, parent).data(LABEL_ROLE) != self.label:
+            return False
         return super().filterAcceptsRow(row, parent)
 
 
@@ -287,12 +303,20 @@ class NameDelegate(QStyledItemDelegate):
             cat = category(st)
             painter.setFont(state_font)
             painter.setPen(state_color(cat, "_fg"))
-            painter.drawText(QRectF(x, top + name_h, width, state_h), int(Qt.AlignLeft | Qt.AlignVCenter),
-                             painter.fontMetrics().elidedText(tr(cat), Qt.ElideRight, int(width)))
+            state = painter.fontMetrics().elidedText(tr(cat), Qt.ElideRight, int(width))
+            line = QRectF(x, top + name_h, width, state_h)
+            painter.drawText(line, int(Qt.AlignLeft | Qt.AlignVCenter), state)
+            label = index.data(LABEL_ROLE)
+            used = painter.fontMetrics().horizontalAdvance(state)
+            if label and used < width:  # then the label, quieter: "Seeding · Linux"
+                painter.setPen(QColor(theme.current["muted"]))
+                painter.drawText(line.adjusted(used, 0, 0, 0), int(Qt.AlignLeft | Qt.AlignVCenter),
+                                 painter.fontMetrics().elidedText(" · " + label, Qt.ElideRight, int(width - used)))
         painter.restore()
 
 
 COUNT_ROLE = Qt.UserRole + 3  # a sidebar filter's number of torrents
+ICON_ROLE = Qt.UserRole + 4  # a sidebar row's icon, if not the one FILTER_ICONS gives
 
 
 class FilterDelegate(QStyledItemDelegate):
@@ -318,7 +342,8 @@ class FilterDelegate(QStyledItemDelegate):
             color = t["danger"]
         else:
             color = t["accent"] if selected else t["muted"]
-        icons.paint(painter, FILTER_ICONS.get(name, "all"), QRectF(r.left() + 10, r.center().y() - 8, 16, 16), color)
+        icon_rect = QRectF(r.left() + 10, r.center().y() - 8, 16, 16)
+        icons.paint(painter, index.data(ICON_ROLE) or FILTER_ICONS.get(name, "all"), icon_rect, color)
         font = QFont(option.font)
         if selected:
             font.setWeight(QFont.DemiBold)

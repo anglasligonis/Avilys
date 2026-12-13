@@ -188,7 +188,7 @@ def describe(st: dict[str, tuple[bool, str | None]]) -> str:
     if all(ours for ours, _ in st.values()):
         return tr("Avilys opens magnet links and .torrent files.")
     parts = []
-    for kind, (ours, name) in st.items():
+    for kind, (_ours, name) in st.items():
         parts.append(tr(KINDS_OPEN_IN[kind], app=name) if name else tr(KINDS_NO_APP[kind]))
     return " ".join(parts)
 

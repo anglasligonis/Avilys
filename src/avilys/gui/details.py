@@ -4,14 +4,28 @@ Pieces and Speed."""
 from __future__ import annotations
 
 import time
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 
 import libtorrent as lt
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
-    QAbstractItemView, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu,
-    QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QAbstractItemView,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
 
 from .. import display
@@ -33,7 +47,7 @@ GENERAL_FIELDS = [N_("Save path"), N_("Size"), N_("Downloaded"), N_("Uploaded"),
                   N_("Pieces"), N_("Connections"), N_("Added"), N_("Active for"), N_("Seeding for"), N_("Info-hash")]
 
 
-def make_table(headers: list[str], right_cols: set[int] = frozenset(), stretch: int = 0) -> QTableWidget:
+def make_table(headers: list[str], right_cols: AbstractSet[int] = frozenset(), stretch: int = 0) -> QTableWidget:
     """headers: English, marked with N_(); translated here."""
     t = QTableWidget(0, len(headers))
     t.setHorizontalHeaderLabels([tr(h) for h in headers])
@@ -391,7 +405,7 @@ class DetailPane(QTabWidget):
         if not ok:
             return
         errors = []
-        for line in filter(None, (l.strip() for l in text.splitlines())):
+        for line in filter(None, (t.strip() for t in text.splitlines())):
             try:
                 self.engine.add_tracker(self.handle, line)
             except ValueError as e:

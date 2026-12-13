@@ -16,11 +16,11 @@ pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
 
 import libtorrent as lt  # noqa: E402
 from PySide6.QtCore import Qt  # noqa: E402
+from test_engine import engine, make_torrent  # noqa: E402
 
-from avilys.engine import Config  # noqa: E402
+from avilys.engine import Config, key_of  # noqa: E402
 from avilys.gui.app import MainWindow, make_app  # noqa: E402
 from avilys.gui.models import COUNT_ROLE, category  # noqa: E402
-from test_engine import engine, make_torrent  # noqa: E402
 
 
 def spin(app, cond, others=(), timeout=30.0):
@@ -335,8 +335,9 @@ def throttled_seeder(tmp_path, tfile, rate=2 * 1024 * 1024):
 
 
 def test_peers_flags_pieces_and_speed_graph(tmp_path):
-    from avilys.geoip import GeoIP
     from test_extras import make_country_db
+
+    from avilys.geoip import GeoIP
 
     app = make_app([])
     seed_dir = tmp_path / "seeder" / "data"
@@ -410,7 +411,8 @@ def test_settings_tabs_round_trip(tmp_path):
     from avilys.gui.dialogs import SettingsDialog
 
     make_app([])
-    cfg = gui_config(tmp_path, listen="0.0.0.0:6881,[::]:6881", seed_ratio=1.5, active_downloads=-1, alt_schedule=True, alt_from="22:00",
+    cfg = gui_config(tmp_path, listen="0.0.0.0:6881,[::]:6881", seed_ratio=1.5, active_downloads=-1,
+                     alt_schedule=True, alt_from="22:00",
                      alt_to="06:30", watch_dir=tmp_path / "watch", blocklist=tmp_path / "list.p2p",
                      incomplete_dir=tmp_path / "unfinished")
     dlg = SettingsDialog(cfg)
@@ -426,7 +428,15 @@ def test_settings_tabs_round_trip(tmp_path):
     dlg.prevent_sleep.setChecked(True)
     assert not dlg.anonymous.isChecked()
     dlg.anonymous.setChecked(True)
+    assert not dlg.proxy_host.isEnabled()  # no proxy: its fields are greyed out
+    dlg.proxy_type.setCurrentIndex(dlg.proxy_type.findData("socks5"))
+    assert dlg.proxy_host.isEnabled()
+    dlg.proxy_host.setText(" 10.8.0.1 ")
+    dlg.proxy_port.setValue(9050)
+    dlg.on_finish.setText('  notify-send "%N"  ')
     new = dlg.result_config()
+    assert new.on_finish == 'notify-send "%N"'
+    assert (new.proxy_type, new.proxy_host, new.proxy_port) == ("socks5", "10.8.0.1", 9050)
     assert new.anonymous
     assert (new.seed_hours, new.watch_dir, new.active_seeds) == (12, None, -1)
     assert new.incomplete_dir is None and new.prevent_sleep
@@ -731,11 +741,11 @@ def test_torrent_errors_are_shown_and_can_be_retried(tmp_path):
 
 
 def test_new_version_pop_up(tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QMessageBox
+
+    from test_update import fake_github, release
 
     from avilys import __version__
     from avilys.gui import app as app_mod
-    from test_update import fake_github, release
 
     app = make_app([])
     win = MainWindow(gui_config(tmp_path))
@@ -889,3 +899,73 @@ def test_names_from_torrents_are_shown_as_text_not_html(tmp_path, monkeypatch):
     assert all(f.textFormat() == Qt.PlainText for f in win.details.fields.values())
     win.quit()
 
+
+
+def test_window_reports_torrents_it_could_not_restore(tmp_path):
+    app = make_app([])
+    cfg = gui_config(tmp_path)
+    torrents = cfg.state_dir / "torrents"
+    torrents.mkdir(parents=True)
+    (torrents / ("e" * 40 + ".resume")).write_bytes(b"damaged")
+    win = MainWindow(cfg)
+    spin(app, lambda: win.notifications)
+    title, text = win.notifications[0]
+    assert title == "1 torrent couldn't be restored" and str(torrents) in text
+    win.quit()
+
+
+def test_labels_in_the_sidebar_menu_and_add_dialog(tmp_path, monkeypatch):
+    from avilys.engine import parse_source
+    from avilys.gui import app as app_mod
+    from avilys.gui.add_dialog import AddTorrentDialog
+    from avilys.gui.app import LABEL_FILTER_ROLE
+
+    app = make_app([])
+    win = MainWindow(gui_config(tmp_path))
+    win.show()
+    assert win.label_filters.isHidden()  # nothing to show before the first label
+    one, two = ("magnet:?xt=urn:btih:" + d * 40 + "&dn=" + n for d, n in (("1", "one"), ("2", "two")))
+    assert win.add_sources([one, two]) == []
+    spin(app, lambda: win.model.rowCount() == 2)
+
+    # A new label from the right-click menu, with a folder of its own
+    folder = tmp_path / "Linux"
+    monkeypatch.setattr(app_mod.QInputDialog, "getText", lambda *a, **k: (" Linux ", True))
+    monkeypatch.setattr(app_mod.QMessageBox, "question", lambda *a, **k: app_mod.QMessageBox.Yes)
+    monkeypatch.setattr(app_mod.QFileDialog, "getExistingDirectory", lambda *a, **k: str(folder))
+    win.table.selectRow(0)
+    (h,) = win.selected_handles()
+    assert win.new_label([h]) == "Linux"
+    assert win.cfg.labels == {"Linux": str(folder)}
+    spin(app, lambda: Path(h.status().save_path).parent == folder.resolve())
+    assert win.engine.labels == {key_of(h): "Linux"}
+    assert json.loads((win.cfg.state_dir / "settings.json").read_text())["labels"] == {"Linux": str(folder)}
+
+    # The sidebar shows it, counts it and filters by it
+    win.refresh()
+    assert not win.label_filters.isHidden()
+    rows = {win.label_filters.item(i).data(LABEL_FILTER_ROLE): win.label_filters.item(i).data(COUNT_ROLE)
+            for i in range(win.label_filters.count())}
+    assert rows == {None: 2, "": 1, "Linux": 1}
+    win.label_filters.setCurrentRow(2)
+    assert win.proxy.rowCount() == 1
+    win.label_filters.setCurrentRow(1)
+    assert win.proxy.rowCount() == 1 and win.selected_handles() != [h]
+
+    # The add dialog offers the labels; picking one switches the folder
+    win.label_filters.setCurrentRow(2)
+    assert win._label_for_new() == "Linux"
+    dlg = AddTorrentDialog(parse_source("magnet:?xt=urn:btih:" + "3" * 40), folder, labels=win.cfg.labels,
+                           label="Linux", default_folder=win.cfg.save_path)
+    assert dlg.label() == "Linux"
+    dlg.label_box.setCurrentIndex(dlg.label_box.findData(""))
+    assert Path(dlg.save_path.text()) == win.cfg.save_path
+    dlg.save_path.setText(str(tmp_path / "picked"))  # typed by hand: the label leaves it alone
+    dlg.label_box.setCurrentIndex(dlg.label_box.findData("Linux"))
+    assert Path(dlg.save_path.text()) == tmp_path / "picked"
+
+    # Deleting the label keeps the torrent (and its files) without it
+    win.delete_label("Linux")
+    assert win.cfg.labels == {} and win.engine.labels == {}
+    assert win.label_filters.isHidden() and win.proxy.rowCount() == 2
+    win.quit()

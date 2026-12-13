@@ -11,6 +11,7 @@ from pathlib import Path
 import libtorrent as lt
 import pytest
 
+from avilys import engine as engine_mod
 from avilys.engine import UTP_SOCKET, Config, Engine, forget, saved_torrents
 
 
@@ -181,15 +182,14 @@ def test_a_failed_resume_save_does_not_stop_other_events(tmp_path, monkeypatch):
     mode, end Avilys without saving. The save is tried again later."""
     eng = engine(tmp_path, "a")
     state = tmp_path / "a" / "state"
-    real_write = Path.write_bytes
     disk_full = True
 
-    def write_bytes(self, data):
-        if disk_full and self.suffix == ".tmp" and state in self.parents:
-            raise OSError(errno.ENOSPC, "No space left on device", str(self))
-        return real_write(self, data)
+    def full_open(path, mode="r", *args, **kwargs):  # resume and session files don't fit
+        if disk_full and "w" in mode and Path(path).suffix == ".tmp":
+            raise OSError(errno.ENOSPC, "No space left on device", str(path))
+        return open(path, mode, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "write_bytes", write_bytes)
+    monkeypatch.setattr(engine_mod, "open", full_open, raising=False)
     first = eng.add("magnet:?xt=urn:btih:" + "1" * 40 + "&dn=one")
     second = eng.add("magnet:?xt=urn:btih:" + "2" * 40 + "&dn=two")
     wait_for(eng, lambda: {first, second} <= eng.handles.keys() and eng._pending_saves == 0)
@@ -745,5 +745,339 @@ def test_downloads_carry_the_mark_of_the_web_on_windows(tmp_path):
     wait_for(leecher, lambda: h.status().is_seeding and os.path.exists(zone), others=[seeder])
     with open(zone) as f:
         assert "ZoneId=3" in f.read()
+    leecher.shutdown()
+    seeder.shutdown()
+
+
+# -- resume files: backups and damaged files -----------------------------------
+def _saved_magnet(tmp_path, digit: str = "a"):
+    """A session that saved one magnet, shut down. Returns (state dir, key)."""
+    eng = engine(tmp_path, "r")
+    key = eng.add(f"magnet:?xt=urn:btih:{digit * 40}&dn=kept")
+    wait_for(eng, lambda: key in eng.handles and eng._pending_saves == 0)
+    eng.save_resume(eng.handles[key])  # a second save: the first becomes the backup
+    wait_for(eng, lambda: eng._pending_saves == 0)
+    eng.shutdown()
+    return tmp_path / "r" / "state", key
+
+
+def test_a_save_keeps_the_previous_resume_file_as_a_backup(tmp_path):
+    state, key = _saved_magnet(tmp_path)
+    torrents = state / "torrents"
+    assert (torrents / f"{key}.resume").is_file() and (torrents / f"{key}.resume.bak").is_file()
+    assert not list(torrents.glob("*.tmp"))
+    assert [k for k, _ in saved_torrents(state)] == [key]
+
+
+def test_a_damaged_resume_file_falls_back_to_its_backup(tmp_path):
+    state, key = _saved_magnet(tmp_path)
+    (state / "torrents" / f"{key}.resume").write_bytes(b"")  # e.g. a power cut on a lying disk
+    eng = engine(tmp_path, "r")
+    assert eng.resume_all() == 1 and eng.unreadable == []
+    wait_for(eng, lambda: key in eng.handles and eng._pending_saves == 0)
+    assert any("restored kept from its backup" in e for e in eng.events)
+    eng.save_all()  # it is written afresh
+    wait_for(eng, lambda: eng._pending_saves == 0)
+    assert lt.read_resume_data((state / "torrents" / f"{key}.resume").read_bytes())
+    eng.shutdown()
+
+
+def test_a_save_cut_off_between_the_renames_is_recovered(tmp_path):
+    state, key = _saved_magnet(tmp_path)
+    (state / "torrents" / f"{key}.resume").unlink()  # only the backup made it
+    eng = engine(tmp_path, "r")
+    assert eng.resume_all() == 1
+    wait_for(eng, lambda: key in eng.handles)
+    eng.shutdown()
+
+
+def test_unreadable_resume_files_are_set_aside_and_reported(tmp_path):
+    state, key = _saved_magnet(tmp_path)
+    torrents = state / "torrents"
+    for name in (f"{key}.resume", f"{key}.resume.bak"):
+        (torrents / name).write_bytes(b"not bencode")
+    eng = engine(tmp_path, "r")
+    assert eng.resume_all() == 0
+    assert eng.unreadable == [f"{key}.resume"]
+    assert sorted(f.name for f in torrents.iterdir()) == [f"{key}.resume.bak.corrupt", f"{key}.resume.corrupt"]
+    eng.shutdown()
+    assert engine(tmp_path, "r").resume_all() == 0  # never tried again
+
+
+def test_removing_a_torrent_also_deletes_its_backup(tmp_path):
+    state, key = _saved_magnet(tmp_path)
+    eng = engine(tmp_path, "r")
+    eng.resume_all()
+    wait_for(eng, lambda: key in eng.handles)
+    eng.remove(eng.handles[key])
+    assert list((state / "torrents").iterdir()) == []
+    eng.shutdown()
+    assert engine(tmp_path, "r").resume_all() == 0
+
+
+def test_forget_deletes_the_backup_too(tmp_path):
+    state, key = _saved_magnet(tmp_path)
+    assert forget(state, key[:8]) == [key]
+    assert list((state / "torrents").iterdir()) == []
+
+
+def test_cached_statuses_follow_changes(tmp_path):
+    """The window's list uses statuses(cached=True): libtorrent reports only
+    torrents that changed. Changes made through the engine show at once."""
+    eng = engine(tmp_path, "c")
+    keys = [eng.add(f"magnet:?xt=urn:btih:{d * 40}&dn=t{d}") for d in "123"]
+    wait_for(eng, lambda: set(keys) <= eng.handles.keys())
+    first = eng.statuses(cached=True)
+    assert sorted(st.name for st in first) == ["t1", "t2", "t3"]
+    h = eng.handles[keys[0]]
+    eng.pause(h)  # shown paused straight away, not a tick later
+    (st,) = [st for st in eng.statuses(cached=True) if st.handle == h]
+    assert st.flags & lt.torrent_flags.paused
+
+    h.resume()  # behind the engine's back: arrives with the next update
+    def resumed():
+        (st,) = [st for st in eng.statuses(cached=True) if st.handle == h]
+        return not st.flags & lt.torrent_flags.paused
+    wait_for(eng, resumed)
+
+    eng.remove(eng.handles[keys[1]])
+    assert len(eng.statuses(cached=True)) == 2
+    eng.shutdown()
+
+
+# -- proxy ----------------------------------------------------------------
+class Socks5Proxy:
+    """Just enough of a SOCKS5 server (RFC 1928/1929, CONNECT only) to see
+    what goes through it. Records each sign-in and destination."""
+
+    def __init__(self, user: str = "", password: str = ""):
+        import socket
+        import threading
+
+        self.user, self.password = user, password
+        self.signed_in: list[tuple[str, str]] = []
+        self.connects: list[tuple[str, int]] = []
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.port = self.server.getsockname()[1]
+        self._threading = threading
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def close(self):
+        self.server.close()
+
+    def _serve(self):
+        while True:
+            try:
+                client, _ = self.server.accept()
+            except OSError:
+                return
+            self._threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+
+    @staticmethod
+    def _read(sock, n):
+        data = b""
+        while len(data) < n:
+            chunk = sock.recv(n - len(data))
+            if not chunk:
+                raise OSError("closed")
+            data += chunk
+        return data
+
+    def _handle(self, client):
+        import socket
+        import struct
+
+        try:
+            _, n = self._read(client, 2)
+            methods = self._read(client, n)
+            if self.user:
+                if 2 not in methods:
+                    client.sendall(b"\x05\xff")
+                    return
+                client.sendall(b"\x05\x02")
+                _, ulen = self._read(client, 2)
+                user = self._read(client, ulen).decode()
+                (plen,) = self._read(client, 1)
+                password = self._read(client, plen).decode()
+                self.signed_in.append((user, password))
+                ok = (user, password) == (self.user, self.password)
+                client.sendall(b"\x01\x00" if ok else b"\x01\x01")
+                if not ok:
+                    return
+            else:
+                client.sendall(b"\x05\x00")
+            _, cmd, _, atyp = self._read(client, 4)
+            if atyp == 1:
+                host = socket.inet_ntoa(self._read(client, 4))
+            elif atyp == 3:
+                (n,) = self._read(client, 1)
+                host = self._read(client, n).decode()
+            else:
+                host = socket.inet_ntop(socket.AF_INET6, self._read(client, 16))
+            (port,) = struct.unpack("!H", self._read(client, 2))
+            if cmd != 1:
+                client.sendall(b"\x05\x07\x00\x01" + bytes(6))  # command not supported
+                return
+            self.connects.append((host, port))
+            upstream = socket.create_connection((host, port), timeout=10)
+            upstream.settimeout(None)
+            client.sendall(b"\x05\x00\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", 0))
+        except OSError:
+            client.close()
+            return
+
+        def pipe(a, b):
+            try:
+                while data := a.recv(65536):
+                    b.sendall(data)
+            except OSError:
+                pass
+            finally:
+                for s in (a, b):
+                    try:
+                        s.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+        self._threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
+        pipe(upstream, client)
+
+
+@pytest.mark.parametrize("user", ["", "alice"])
+def test_peers_connect_through_a_socks5_proxy(tmp_path, user):
+    proxy = Socks5Proxy(user, "s3cret")
+    seed_dir = tmp_path / "seeder" / "data"
+    seed_dir.mkdir(parents=True)
+    tfile = make_torrent(seed_dir, tmp_path / "t.torrent", size=256 * 1024)
+    seeder = engine(tmp_path, "seeder", utp=False)
+    leecher = engine(tmp_path, "leecher", utp=False, proxy_type="socks5", proxy_host="127.0.0.1",
+                     proxy_port=proxy.port, proxy_user=user, proxy_password="s3cret")
+    seeder.add(str(tfile), reuse_existing=True)
+    key = leecher.add(str(tfile))
+    wait_for(seeder, lambda: seeder.handles and key in leecher.handles
+             and seeder.statuses()[0].is_seeding, others=[leecher])
+    port = seeder.ses.listen_port()
+    leecher.handles[key].connect_peer(("127.0.0.1", port))
+    wait_for(leecher, lambda: leecher.statuses()[0].is_seeding, others=[seeder])
+    assert ("127.0.0.1", port) in proxy.connects
+    if user:
+        assert proxy.signed_in and set(proxy.signed_in) == {("alice", "s3cret")}
+    leecher.shutdown()
+    seeder.shutdown()
+    proxy.close()
+
+
+def test_proxy_settings_reach_libtorrent(tmp_path):
+    from avilys.engine import proxy_settings
+
+    base = Config(state_dir=tmp_path, save_path=tmp_path)
+    assert proxy_settings(base)["proxy_type"] == int(lt.proxy_type_t.none)
+    # Chosen but no address: no proxy (rather than one libtorrent can't reach)
+    assert proxy_settings(Config(state_dir=tmp_path, save_path=tmp_path, proxy_type="http"))["proxy_type"] == 0
+    s = proxy_settings(Config(state_dir=tmp_path, save_path=tmp_path, proxy_type="http", proxy_host=" proxy.lan ",
+                              proxy_port=3128, proxy_user="me", proxy_password="pw", proxy_peers=False))
+    assert s["proxy_type"] == int(lt.proxy_type_t.http_pw) and s["proxy_hostname"] == "proxy.lan"
+    assert (s["proxy_port"], s["proxy_username"], s["proxy_password"]) == (3128, "me", "pw")
+    assert not s["proxy_peer_connections"] and s["proxy_tracker_connections"] and s["proxy_hostnames"]
+    # A password without a user name isn't sent
+    s = proxy_settings(Config(state_dir=tmp_path, save_path=tmp_path, proxy_type="socks5",
+                              proxy_host="h", proxy_password="pw"))
+    assert s["proxy_type"] == int(lt.proxy_type_t.socks5) and s["proxy_password"] == ""
+
+
+def test_trackers_go_through_the_proxy_by_name(tmp_path):
+    """The tracker's name is sent to the proxy, not looked up here, and a
+    proxy on this computer works with local addresses blocked (the default)."""
+    proxy = Socks5Proxy()
+    eng = engine(tmp_path, "t", allow_local_network=False, proxy_type="socks5",
+                 proxy_host="127.0.0.1", proxy_port=proxy.port)
+    eng.add("magnet:?xt=urn:btih:" + "c" * 40 + "&tr=http%3A%2F%2Ftracker.example%3A6969%2Fannounce")
+    wait_for(eng, lambda: ("tracker.example", 6969) in proxy.connects, timeout=15)
+    eng.shutdown()
+    proxy.close()
+
+
+# -- labels ---------------------------------------------------------------
+def test_labels_pick_the_folder_survive_a_restart_and_move_files(tmp_path):
+    movies, linux = tmp_path / "Movies", tmp_path / "Linux"
+    data = tmp_path / "src"
+    data.mkdir()
+    tfile = make_torrent(data, tmp_path / "t.torrent", size=64 * 1024)
+    labels = {"Movies": str(movies), "Linux": str(linux), "Misc": ""}
+    eng = engine(tmp_path, "l", labels=labels)
+    from avilys.engine import parse_source
+
+    key = eng.add_params(parse_source(str(tfile)), label="Movies")
+    magnet = eng.add_params(parse_source("magnet:?xt=urn:btih:" + "d" * 40), label="Misc")
+    wait_for(eng, lambda: {key, magnet} <= eng.handles.keys() and eng._pending_saves == 0)
+    h = eng.handles[key]
+    assert Path(h.status().save_path).parent == movies.resolve()
+    assert Path(eng.handles[magnet].status().save_path).parent == eng.cfg.save_path.resolve()
+    eng.shutdown()
+
+    eng = engine(tmp_path, "l", labels=labels)
+    eng.resume_all()
+    wait_for(eng, lambda: {key, magnet} <= eng.handles.keys())
+    assert eng.labels == {key: "Movies", magnet: "Misc"}
+    h = eng.handles[key]
+    assert not eng.set_label(h, "Movies")  # already there: nothing moves
+    assert eng.set_label(h, "Linux")  # its own folder: the files follow
+    wait_for(eng, lambda: Path(h.status().save_path).parent == linux.resolve())
+    assert not eng.set_label(h, "")  # no label: the files stay
+    assert key not in eng.labels and Path(h.status().save_path).parent == linux.resolve()
+    eng.drop_label("Misc")
+    assert eng.labels == {}
+    wait_for(eng, lambda: eng._pending_saves == 0)
+    eng.shutdown()
+    eng = engine(tmp_path, "l", labels=labels)
+    eng.resume_all()
+    wait_for(eng, lambda: {key, magnet} <= eng.handles.keys())
+    assert eng.labels == {}
+    eng.shutdown()
+
+
+# -- on finish ------------------------------------------------------------
+def test_on_finish_arguments_are_never_a_shell_command():
+    from avilys.engine import hook_command
+
+    values = {"name": 'x"; rm -rf ~; echo "$(id)', "path": "/d/a b/x", "folder": "/d/a b", "hash": "ab12",
+              "label": ""}
+    assert hook_command('notify-send "Done: %N" %F', values, windows=False) == [
+        "notify-send", 'Done: x"; rm -rf ~; echo "$(id)', "/d/a b/x"]
+    assert hook_command("tool --hash=%I --label=%L 100%%", values, windows=False) == [
+        "tool", "--hash=ab12", "--label=", "100%"]
+    # Windows paths keep their backslashes
+    assert hook_command(r'"C:\Program Files\tool.exe" %D', values, windows=True) == [
+        r"C:\Program Files\tool.exe", "/d/a b"]
+    with pytest.raises(ValueError):
+        hook_command('unbalanced "quote', values, windows=False)
+
+
+def test_on_finish_runs_once_files_are_in_place(tmp_path):
+    import sys
+
+    out = tmp_path / "ran.txt"
+    script = tmp_path / "record.py"
+    script.write_text("import sys, pathlib\n"
+                      f"pathlib.Path({str(out)!r}).open('a').write(repr(sys.argv[1:]) + '\\n')\n")
+    command = f'"{sys.executable}" "{script}" "%N" %F %L'
+    seed_dir = tmp_path / "seeder" / "data"
+    seed_dir.mkdir(parents=True)
+    tfile = make_torrent(seed_dir, tmp_path / "t.torrent", size=128 * 1024)
+    seeder = engine(tmp_path, "seeder", on_finish=command)  # already complete: runs nothing
+    final = tmp_path / "leecher" / "done"
+    leecher = engine(tmp_path, "leecher", on_finish=command, incomplete_dir=tmp_path / "leecher" / "partial",
+                     labels={"Linux": str(final)})
+    seeder.add(str(tfile), reuse_existing=True)
+    from avilys.engine import parse_source
+    key = leecher.add_params(parse_source(str(tfile)), label="Linux")
+    wait_for(seeder, lambda: seeder.handles and key in leecher.handles
+             and seeder.statuses()[0].is_seeding, others=[leecher])
+    leecher.handles[key].connect_peer(("127.0.0.1", seeder.ses.listen_port()))
+    wait_for(leecher, lambda: out.exists() and out.read_text().count("\n") == 1, others=[seeder])
+    name, path, label = eval(out.read_text())
+    assert (name, label) == ("payload.bin", "Linux")
+    assert Path(path).parent.parent == final.resolve() and Path(path).is_file()  # moved out of partial/
+    assert seeder.hooks_run == []
     leecher.shutdown()
     seeder.shutdown()

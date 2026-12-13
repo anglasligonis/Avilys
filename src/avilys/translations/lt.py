@@ -25,6 +25,10 @@ def plural(n: int) -> int:
 
 STRINGS = {
     # -- engine: errors and the event log ------------------------------------
+    "restored {name} from its backup": "{name} atkurtas iš atsarginės kopijos",
+    "couldn't run the command for finished downloads: {error}":
+        "nepavyko paleisti komandos baigtiems atsisiuntimams: {error}",
+    "ran {program} for {name}": "paleista {program} torentui {name}",
     "country database updated": "šalių duomenų bazė atnaujinta",
     "network adapter {name} isn't connected": "tinklo adapteris {name} neprijungtas",
     "country database update failed: {error}": "nepavyko atnaujinti šalių duomenų bazės: {error}",
@@ -200,6 +204,13 @@ STRINGS = {
     "{n} downloading": "atsiunčiama: {n}",
     "{n} seeding": "skleidžiama: {n}",
     "Torrent stopped": "Torentas sustabdytas",
+    "{n} torrents couldn't be restored": [
+        "Nepavyko atkurti {n} torento",
+        "Nepavyko atkurti {n} torentų",
+        "Nepavyko atkurti {n} torentų",
+    ],
+    "Their saved state is damaged. The files are kept in {folder}, renamed *.corrupt.":
+        "Jų išsaugota būsena sugadinta. Failai paliekami aplanke {folder}, pervadinti į *.corrupt.",
     "Avilys is still running": "Avilys tebeveikia",
     "Downloads continue in the background. Right-click the tray icon to quit.":
         "Atsiuntimai tęsiami fone. Norėdami užverti programą, spustelėkite dėklo piktogramą dešiniuoju pelės mygtuku.",
@@ -339,6 +350,47 @@ STRINGS = {
         "Jūsų IP adresą siuntėjai mato ir toliau: norėdami jį paslėpti, naudokite VPN. "
         "Kai kurie privatūs sekliai nepriima programų, kurių negali atpažinti.",
     "Privacy": "Privatumas",
+    "No command": "Jokios komandos",
+    "Command to run when a download finishes": "Komanda, vykdoma baigus atsisiuntimą",
+    "When finished, run": "Baigus, vykdyti",
+    "%N name, %F the downloaded file or folder, %D the folder it is in, "
+    "%I info-hash, %L label. Each stays one argument; no shell is used, so "
+    "for pipes or redirection run a script.":
+        "%N pavadinimas, %F atsisiųstas failas ar aplankas, %D aplankas, kuriame jis yra, "
+        "%I info maiša, %L žymė. Kiekvienas lieka vienu argumentu; komandų apvalkalas "
+        "nenaudojamas, tad kanalams ar nukreipimams paleiskite scenarijų.",
+    "Labels": "Žymės",
+    "Label": "Žymė",
+    "No label": "Be žymės",
+    "New label…": "Nauja žymė…",
+    "New label": "Nauja žymė",
+    "Name:": "Pavadinimas:",
+    "Save torrents labelled “{name}” in a folder of their own?":
+        "Ar torentus su žyme „{name}“ saugoti atskirame aplanke?",
+    "Folder for “{name}”": "Aplankas žymei „{name}“",
+    "Choose folder…": "Pasirinkti aplanką…",
+    "Use the usual save folder": "Naudoti įprastą išsaugojimo aplanką",
+    "Delete label": "Ištrinti žymę",
+    "Moving {n} torrents to {folder}": [
+        "{n} torentas perkeliamas į {folder}",
+        "{n} torentai perkeliami į {folder}",
+        "{n} torentų perkeliama į {folder}",
+    ],
+    "Proxy": "Tarpinis serveris",
+    "Sign-in": "Prisijungimas",
+    "None": "Nėra",
+    "SOCKS5": "SOCKS5",
+    "HTTP": "HTTP",
+    "address": "adresas",
+    "user name (optional)": "naudotojo vardas (neprivaloma)",
+    "password": "slaptažodis",
+    "Connect to peers through the proxy too": "Ir prie siuntėjų jungtis per tarpinį serverį",
+    "Trackers always go through the proxy. An HTTP proxy carries only TCP, so DHT, "
+    "µTP and UDP trackers don't use it. The password is saved unencrypted "
+    "in Avilys's settings file.":
+        "Sekliai visada pasiekiami per tarpinį serverį. HTTP tarpinis serveris perduoda tik TCP, "
+        "todėl DHT, µTP ir UDP sekliai jo nenaudoja. Slaptažodis saugomas nešifruotas "
+        "Avilio nustatymų faile.",
     "Remove “{name}” from the list?": "Pašalinti „{name}“ iš sąrašo?",
     "Remove {n} torrents from the list?": [
         "Pašalinti {n} torentą iš sąrašo?",

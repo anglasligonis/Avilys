@@ -6,16 +6,18 @@ import dataclasses
 import json
 from pathlib import Path
 
-from .engine import ENCRYPTION, Config, listen_port, parse_time
+from .engine import ENCRYPTION, PROXIES, Config, listen_port, parse_time, write_atomically
 from .i18n import LANGUAGES
 
 FILE = "settings.json"
 SAVED = ("save_path", "listen", "dht", "utp", "lsd", "port_mapping", "encryption",
          "download_limit", "upload_limit", "seed_ratio", "seed_hours", "active_downloads",
          "active_seeds", "watch_dir", "alt_download_limit", "alt_upload_limit", "alt_enabled",
-         "alt_schedule", "alt_from", "alt_to", "interface", "allow_local_network", "blocklist", "incomplete_dir", "anonymous",
+         "alt_schedule", "alt_from", "alt_to", "interface", "allow_local_network", "blocklist", "incomplete_dir",
+         "anonymous",
          "theme", "language", "close_to_tray", "confirm_add", "peer_countries", "prevent_sleep",
-         "check_updates", "skipped_version")
+         "check_updates", "skipped_version", "proxy_type", "proxy_host", "proxy_port", "proxy_user",
+         "proxy_password", "proxy_peers", "labels", "on_finish")
 PATHS = ("watch_dir", "blocklist", "incomplete_dir")  # optional paths
 THEMES = ("system", "light", "dark")
 TIMES = ("alt_from", "alt_to")  # "HH:MM"
@@ -34,6 +36,9 @@ def _valid(name: str, value, default) -> bool:
         return value is None or (isinstance(value, str) and value != "")
     if name == "save_path":
         return isinstance(value, str) and value != ""
+    if name == "labels":  # {"Movies": "/home/me/Movies", "Linux": ""}
+        return isinstance(value, dict) and all(
+            isinstance(k, str) and k.strip() and isinstance(v, str) for k, v in value.items())
     if name in TIMES:
         return parse_time(value) is not None
     if name in OPTIONAL_NUMBERS:
@@ -66,6 +71,10 @@ def load(state_dir: Path) -> Config:
             changes[key] = Path(changes[key])
     if changes.get("encryption") not in ENCRYPTION:
         changes.pop("encryption", None)
+    if changes.get("proxy_type") not in PROXIES:
+        changes.pop("proxy_type", None)
+    if not 1 <= changes.get("proxy_port", 1080) <= 65535:
+        changes.pop("proxy_port", None)
     if changes.get("theme") not in THEMES:
         changes.pop("theme", None)
     if changes.get("language") not in ("system", *LANGUAGES):
@@ -84,10 +93,7 @@ def save(cfg: Config) -> None:
     for key in PATHS:
         data[key] = str(getattr(cfg, key)) if getattr(cfg, key) else None
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
-    path = cfg.state_dir / FILE
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    tmp.replace(path)
+    write_atomically(cfg.state_dir / FILE, json.dumps(data, indent=2).encode())
 
 
 def port_of(listen: str) -> int:

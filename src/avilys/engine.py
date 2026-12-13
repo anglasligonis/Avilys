@@ -8,13 +8,19 @@ import gzip
 import ipaddress
 import os
 import re
+import shlex
+import subprocess
 import sys
 import tempfile
+import threading
 import time
+import zlib
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Set
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
+from typing import Any
 
 import libtorrent as lt
 
@@ -90,6 +96,18 @@ class Config:
     allow_local_network: bool = False  # allow non-public tracker, web seed and peer addresses
     blocklist: Path | None = None  # IP blocklist file (P2P, DAT or CIDR lines; may be .gz)
     anonymous: bool = False  # don't tell peers and trackers which client and version this is
+    # Proxy: "none", "socks5" or "http". Trackers always go through it; peers if proxy_peers.
+    proxy_type: str = "none"
+    proxy_host: str = ""
+    proxy_port: int = 1080
+    proxy_user: str = ""  # empty: no sign-in
+    proxy_password: str = ""
+    proxy_peers: bool = True
+    # Labels group torrents. Each has a save folder ("" = the usual one): new
+    # torrents with the label go there, and labelling a torrent moves it there.
+    labels: dict[str, str] = field(default_factory=dict)
+    # Run when a download finishes, e.g. 'notify-send "%N"'. See hook_command().
+    on_finish: str = ""
     # Desktop-window preferences (the engine ignores these)
     theme: str = "system"  # "system", "light" or "dark"
     language: str = "system"  # "system", or a code from i18n.LANGUAGES ("en", "lt")
@@ -110,10 +128,16 @@ FINGERPRINT = lt.default_settings().get("peer_fingerprint", "-LT2000-")
 INCOMING_METRIC = lt.find_metric_idx("net.has_incoming_connections")
 PEERS_METRIC = lt.find_metric_idx("peer.num_peers_connected")
 
+# What the torrent list asks libtorrent for: availability, name and save
+# folder, but not the piece bitfields or the torrent file (the Pieces tab asks
+# for its own). The bindings don't export query_name (64) or query_save_path (128).
+LIST_FLAGS = int(lt.status_flags_t.query_distributed_copies) | 64 | 128
+
 # Our own key in a torrent's resume file: where its files go once it finishes
 # (set while they are still in the folder for unfinished downloads).
 DEST_KEY = b"avilys-destination"
 CHOOSE_KEY = b"avilys-choose-files"
+LABEL_KEY = b"avilys-label"
 
 # Libtorrent uses the same IP filter for resolved trackers, web seeds and peers.
 # Include IPv4-mapped and translation prefixes to cover alternate spellings.
@@ -170,12 +194,15 @@ _WIN_MISSING = {2, 3}         # ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
 def describe_error(value: int, category: str, message: str, windows: bool | None = None) -> str:
     """A plain sentence for a torrent's error; libtorrent's own text otherwise."""
     windows = sys.platform == "win32" if windows is None else windows
+    full: Set[int]
+    denied: Set[int]
+    missing: Set[int]
     if category == "system" and windows:
         full, denied, missing = _WIN_DISK_FULL, _WIN_NO_PERMISSION, _WIN_MISSING
     elif category in ("system", "generic"):
         full, denied, missing = _DISK_FULL, _NO_PERMISSION, _MISSING
     else:
-        full = denied = missing = frozenset()
+        full = denied = missing = frozenset[int]()
     if value in full:
         return tr("The disk is full")
     if value in denied:
@@ -225,6 +252,30 @@ def in_window(start: str, end: str, now: time.struct_time | None = None) -> bool
     return lo <= t < hi if lo <= hi else (t >= lo or t < hi)
 
 
+PROXIES = ("none", "socks5", "http")
+
+
+def proxy_settings(cfg: Config) -> dict:
+    """libtorrent's proxy settings. Names are looked up through the proxy, so
+    the local DNS server doesn't see which trackers are used."""
+    kind = cfg.proxy_type if cfg.proxy_type in PROXIES and cfg.proxy_host.strip() else "none"
+    sign_in = bool(cfg.proxy_user)
+    ptype = {"none": lt.proxy_type_t.none,
+             "socks5": lt.proxy_type_t.socks5_pw if sign_in else lt.proxy_type_t.socks5,
+             "http": lt.proxy_type_t.http_pw if sign_in else lt.proxy_type_t.http}[kind]
+    on = kind != "none"
+    return {
+        "proxy_type": int(ptype),
+        "proxy_hostname": cfg.proxy_host.strip() if on else "",
+        "proxy_port": cfg.proxy_port if on else 0,
+        "proxy_username": cfg.proxy_user if on and sign_in else "",
+        "proxy_password": cfg.proxy_password if on and sign_in else "",
+        "proxy_hostnames": True,
+        "proxy_peer_connections": cfg.proxy_peers,
+        "proxy_tracker_connections": True,
+    }
+
+
 def build_settings(cfg: Config, slow: bool = False) -> dict:
     policy, level = ENCRYPTION[cfg.encryption]
     if cfg.interface:  # only this adapter: if it goes down (VPN off), nothing leaks out another way
@@ -260,6 +311,7 @@ def build_settings(cfg: Config, slow: bool = False) -> dict:
         # The overall cap must not be lower than the two limits together.
         "active_limit": -1 if -1 in (cfg.active_downloads, cfg.active_seeds)
         else max(15, cfg.active_downloads + cfg.active_seeds),
+        **proxy_settings(cfg),
     }
 
 
@@ -277,7 +329,10 @@ def read_blocklist(path: Path) -> list[tuple[str, str]]:
     Gzipped files work too. Unparseable lines are skipped."""
     raw = path.read_bytes()
     if raw[:2] == b"\x1f\x8b":
-        raw = gzip.decompress(raw)
+        try:
+            raw = gzip.decompress(raw)
+        except (EOFError, zlib.error) as e:  # cut short or damaged: say so, like a file that can't be read
+            raise OSError(f"{path.name}: {e}") from None
     ranges = []
     for line in raw.decode("utf-8", errors="replace").splitlines():
         line = line.strip()
@@ -295,8 +350,11 @@ def read_blocklist(path: Path) -> list[tuple[str, str]]:
                 net = ipaddress.ip_network(line.strip(), strict=False)
                 ranges.append((str(net[0]), str(net[-1])))
             elif "-" in line:
-                a, b = line.split("-", 1)
-                ranges.append((_ip(a), _ip(b)))
+                first, last = sorted((ipaddress.ip_address(_ip(x)) for x in line.split("-", 1)),
+                                     key=lambda ip: (ip.version, ip))  # backwards ranges work too
+                if first.version != last.version:
+                    continue  # one end IPv4, the other IPv6: libtorrent refuses it
+                ranges.append((str(first), str(last)))
             else:
                 ip = _ip(line)
                 ranges.append((ip, ip))
@@ -360,6 +418,119 @@ def remove_if_empty(folders) -> None:
                 pass
 
 
+def write_atomically(target: Path, data: bytes, backup: Path | None = None) -> None:
+    """Replace `target` with `data` so that a crash or power cut leaves either
+    the old file or the new one, never half of one. The data reaches the disk
+    (fsync) before the rename. With `backup`, the previous file is kept there.
+    Raises OSError; the temporary file is cleaned up."""
+    tmp = target.with_suffix(".tmp")
+    new = not target.exists()
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if backup is not None and not new:
+            os.replace(target, backup)
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    if new:  # a new name lives in the folder: make that durable too
+        sync_folder(target.parent)
+
+
+def sync_folder(folder: Path) -> None:
+    """Flush a folder's entries to disk (POSIX; Windows can't open folders)."""
+    if sys.platform == "win32":
+        return
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+# A torrent's resume file, the previous copy kept beside it, and the name a
+# file gets once neither can be read (kept for a look, never loaded again).
+RESUME, BACKUP, CORRUPT = ".resume", ".resume.bak", ".corrupt"
+
+
+def resume_files(torrents_dir: Path) -> dict[str, list[Path]]:
+    """key -> the files to try, the resume file before its backup. A key with
+    only a backup is one whose save was cut off between the two renames."""
+    found: dict[str, list[Path]] = {}
+    for f in sorted(torrents_dir.glob("*" + RESUME)):
+        found.setdefault(f.name[:-len(RESUME)], []).append(f)
+    for f in sorted(torrents_dir.glob("*" + BACKUP)):
+        found.setdefault(f.name[:-len(BACKUP)], []).append(f)
+    return found
+
+
+def read_resume(files: list[Path]) -> tuple[Path, lt.add_torrent_params, dict]:
+    """Load the first of `files` that reads: (file, params, raw entry).
+    Raises the last error if none does."""
+    error: Exception = ValueError("no resume file")
+    for f in files:
+        try:
+            data = f.read_bytes()
+            atp = lt.read_resume_data(data)
+            entry = lt.bdecode(data)
+            if not isinstance(entry, dict):
+                raise ValueError("not a resume file")
+            return f, atp, entry
+        except (OSError, RuntimeError, ValueError) as e:
+            error = e
+    raise error
+
+
+def forget_files(torrents_dir: Path, key: str) -> None:
+    """Delete a torrent's resume file and its backup."""
+    for suffix in (RESUME, BACKUP):
+        (torrents_dir / f"{key}{suffix}").unlink(missing_ok=True)
+
+
+HOOK_FIELDS = {"%N": "name", "%F": "path", "%D": "folder", "%I": "hash", "%L": "label"}
+
+
+def hook_command(template: str, values: dict[str, str], windows: bool | None = None) -> list[str]:
+    """Split the user's command into arguments, then fill in the placeholders:
+    %N name, %F the downloaded file or folder, %D the folder it is in,
+    %I info-hash, %L label (%% is a literal %). Values stay whole arguments
+    and no shell sees them, so a torrent's name can't run commands of its own.
+    Raises ValueError for an unbalanced quote."""
+    windows = sys.platform == "win32" if windows is None else windows
+    lex = shlex.shlex(template, posix=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    if windows:  # backslashes are path separators there, not escapes
+        lex.escape = ""
+    args = list(lex)
+    pattern = re.compile("%[NFDIL%]")
+    return [pattern.sub(lambda m: "%" if m[0] == "%%" else values[HOOK_FIELDS[m[0]]], a) for a in args]
+
+
+def run_detached(args: list[str], cwd: Path | None = None) -> subprocess.Popen:
+    """Start a program without waiting for it, a console or our input."""
+    kwargs: dict = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    else:
+        kwargs["start_new_session"] = True  # Ctrl+C in our terminal doesn't reach it
+    proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, **kwargs)
+    threading.Thread(target=proc.wait, daemon=True).start()  # reap it when it ends
+    return proc
+
+
 def new_download_folder(parent: Path, key: str) -> Path:
     """Reserve a directory exclusively, including across Avilys processes."""
     parent = parent.expanduser().resolve()
@@ -383,7 +554,7 @@ class Engine:
                 )
             except Exception:
                 pass
-        params.settings = build_settings(cfg)
+        params.settings = build_settings(cfg)  # type: ignore[assignment]  # a dict works
         self.ses = lt.session(params)
 
         self.handles: dict[str, lt.torrent_handle] = {}
@@ -397,7 +568,7 @@ class Engine:
         self.slow = self._want_slow()
         self.blocked_ranges = 0
         if self.slow:
-            self.ses.apply_settings(build_settings(cfg, True))
+            self.ses.apply_settings(build_settings(cfg, True))  # type: ignore[arg-type]
         self.load_blocklist()
         self.port_mapped = False
         self._pending_saves = 0
@@ -408,6 +579,14 @@ class Engine:
         # removed torrents -> (their reserved folders, files still being deleted?)
         self._cleanup: dict[str, tuple[list[Path], bool]] = {}
         self.files_ready: list[str] = []  # metadata arrived for these; the UI shows a file picker
+        # The latest status of each torrent. libtorrent sends only the ones that
+        # changed (state_update_alert), so a quiet torrent costs nothing.
+        self._status: dict[str, lt.torrent_status] = {}
+        self._fresh: set[str] = set()  # changed by us since the last update: asked directly
+        self.labels: dict[str, str] = {}  # key -> its label
+        self._hook_after_move: set[str] = set()  # finished; run on_finish once the files arrive
+        self.hooks_run: list[list[str]] = []  # on_finish commands started (for tests and the log)
+        self.unreadable: list[str] = []  # resume files that couldn't be read at start (renamed *.corrupt)
         self.marker = mark_downloaded  # swappable in tests
 
     def apply_config(self, cfg: Config) -> None:
@@ -419,7 +598,7 @@ class Engine:
         self.slow = self._want_slow()
         if reload_filter:
             self.load_blocklist()
-        self.ses.apply_settings(build_settings(cfg, self.slow))
+        self.ses.apply_settings(build_settings(cfg, self.slow))  # type: ignore[arg-type]
 
     # -- slow mode (alternative speed limits) ---------------------------------
     def _want_slow(self) -> bool:
@@ -431,7 +610,7 @@ class Engine:
         want = self._want_slow()
         if want != self.slow:
             self.slow = want
-            self.ses.apply_settings(build_settings(self.cfg, want))
+            self.ses.apply_settings(build_settings(self.cfg, want))  # type: ignore[arg-type]
             self.log(tr("slow mode on") if want else tr("slow mode off"))
         return self.slow
 
@@ -469,7 +648,8 @@ class Engine:
         self.save_resume(h)
 
     def remove_tracker(self, h: lt.torrent_handle, url: str) -> None:
-        h.replace_trackers([{"url": t["url"], "tier": t["tier"]} for t in h.trackers() if t["url"] != url])
+        h.replace_trackers([{"url": t["url"], "tier": t["tier"]}  # type: ignore[misc]  # dicts work
+                            for t in h.trackers() if t["url"] != url])
         self.save_resume(h)
 
     # -- adding ---------------------------------------------------------
@@ -481,15 +661,18 @@ class Engine:
         return key in self.handles or key in self._adding
 
     def add_params(self, atp: lt.add_torrent_params, save_path: Path | None = None,
-                   choose_files: bool = False, *, reuse_existing: bool = False) -> str:
+                   choose_files: bool = False, *, reuse_existing: bool = False, label: str = "") -> str:
         """Add prepared params (maybe with file priorities set). Returns the key.
 
         choose_files: for a magnet link, download nothing once its file list
         arrives and report it in `files_ready`, so the user can pick files.
-        reuse_existing: explicitly permit writes to files under the chosen path."""
+        reuse_existing: explicitly permit writes to files under the chosen path.
+        label: one of cfg.labels; without a save_path, its folder is used."""
         if self.has(atp):
             raise ValueError(already_added(atp))
         key = params_key(atp)
+        if label:
+            save_path = save_path or self.label_folder(label)
         parent = Path(save_path or atp.save_path or self.cfg.save_path).expanduser().resolve()
         if reuse_existing:
             parent.mkdir(parents=True, exist_ok=True)
@@ -498,6 +681,8 @@ class Engine:
             self._isolate_download(atp, key, parent)
         atp.flags |= lt.torrent_flags.apply_ip_filter
         self._adding.add(key)
+        if label:
+            self.labels[key] = label
         if choose_files and atp.ti is None:
             self._wait_for_file_choice(atp, key)
         self.ses.async_add_torrent(atp)
@@ -539,13 +724,25 @@ class Engine:
         return bool(self._file_choices)
 
     def resume_all(self) -> int:
-        """Re-add every torrent saved by a previous run."""
+        """Re-add every torrent saved by a previous run. A resume file that
+        can't be read falls back to its backup; if that fails too, both are
+        renamed to *.corrupt and the torrent's name is added to `unreadable`."""
         count = 0
-        for f in sorted(self.torrents_dir.glob("*.resume")):
+        for stem, files in resume_files(self.torrents_dir).items():
             try:
-                data = f.read_bytes()
-                atp = lt.read_resume_data(data)
-                entry = lt.bdecode(data)
+                used, atp, entry = read_resume(files)
+            except Exception as e:
+                for f in files:
+                    try:
+                        f.replace(f.with_name(f.name + CORRUPT))
+                    except OSError:
+                        pass
+                self.unreadable.append(files[0].name)
+                self.log(tr("skipping corrupt resume file {name}: {error}", name=files[0].name, error=e))
+                continue
+            if used.name.endswith(BACKUP):
+                self.log(tr("restored {name} from its backup", name=params_name(atp)))
+            try:
                 dest = entry.get(DEST_KEY)
                 key = params_key(atp)
                 # Old unresolved magnets lack a saved choice. Use a fresh
@@ -561,13 +758,18 @@ class Engine:
                         self._destinations[key] = os.fsdecode(dest)
                     if entry.get(CHOOSE_KEY):
                         self._wait_for_file_choice(atp, key)
+                label = entry.get(LABEL_KEY)
+                if isinstance(label, bytes) and label:
+                    self.labels[key] = label.decode("utf-8", "replace")
             except Exception as e:
-                self.log(tr("skipping corrupt resume file {name}: {error}", name=f.name, error=e))
+                self.log(tr("skipping corrupt resume file {name}: {error}", name=used.name, error=e))
                 continue
             atp.flags |= lt.torrent_flags.apply_ip_filter
             self._adding.add(key)
-            if f.stem != key:
-                self._old_resume_names[key] = f.stem
+            if stem != key:
+                self._old_resume_names[key] = stem
+            elif used.name.endswith(BACKUP):
+                self._unsaved.add(key)  # write a fresh resume file at the next save
             self.ses.async_add_torrent(atp)
             count += 1
         return count
@@ -592,6 +794,7 @@ class Engine:
             self._adding.discard(added_key)
             if a.error.value():
                 self._file_choices.pop(added_key, None)
+                self.labels.pop(added_key, None)
                 dest = self._destinations.pop(added_key, None)
                 remove_if_empty([Path(a.params.save_path), *([Path(dest)] if dest else [])])
                 self.log(tr("add failed: {error}", error=a.error.message()))
@@ -613,7 +816,7 @@ class Engine:
                 self._report_file_choice(key)
             elif key not in self._file_choices:
                 self.mark_files(a.handle)  # also covers files that were finished before a restart
-                self._move_to_destination(a.handle)
+                self._finished(a.handle)
             self.save_resume(a.handle)
         elif isinstance(a, lt.file_prio_alert):
             if a.handle.is_valid():
@@ -622,7 +825,7 @@ class Engine:
                     del self._file_choices[key]
                     if a.handle.status().is_finished:
                         self.mark_files(a.handle)
-                        self._move_to_destination(a.handle)
+                        self._finished(a.handle)
                     self.save_resume(a.handle)
         elif isinstance(a, lt.file_completed_alert):
             if a.handle.is_valid():
@@ -638,15 +841,24 @@ class Engine:
             entry[CHOOSE_KEY] = int(key in self._file_choices)
             if key in self._destinations:
                 entry[DEST_KEY] = os.fsencode(self._destinations[key])
+            if self.labels.get(key):
+                entry[LABEL_KEY] = self.labels[key].encode()
             data = lt.bencode(entry)
-            target = self.torrents_dir / f"{key}.resume"
-            if not self._write_atomically(target, data, params_name(a.params)):
+            target = self.torrents_dir / f"{key}{RESUME}"
+            if not self._write_atomically(target, data, params_name(a.params),
+                                          backup=self.torrents_dir / f"{key}{BACKUP}"):
                 self._unsaved.add(key)  # e.g. a full disk: the next save_all() tries again
                 return
             self._unsaved.discard(key)
             old_name = self._old_resume_names.pop(key, None)
             if old_name:
-                (self.torrents_dir / f"{old_name}.resume").unlink(missing_ok=True)
+                forget_files(self.torrents_dir, old_name)
+        elif isinstance(a, lt.state_update_alert):
+            for st in a.status:
+                key = str(st.info_hashes.get_best())
+                # One we changed since asking would show its old state for a moment
+                if key in self.handles and key not in self._fresh:
+                    self._status[key] = st
         elif isinstance(a, lt.save_resume_data_failed_alert):
             self._pending_saves -= 1
         elif isinstance(a, lt.storage_moved_alert):
@@ -658,13 +870,22 @@ class Engine:
                 dest = self._destinations.get(key)
                 if dest and Path(a.handle.status().save_path) == Path(dest):
                     del self._destinations[key]  # it has arrived
+                if key in self._hook_after_move and key not in self._destinations:
+                    self._hook_after_move.discard(key)
+                    self._run_on_finish(a.handle)
                 self.mark_files(a.handle)  # a move to another drive copies files without the mark
                 self.save_resume(a.handle)
         elif isinstance(a, lt.storage_moved_failed_alert):
             self.log(tr("couldn't move files: {error}", error=a.message()))
+            if a.handle.is_valid() and key_of(a.handle) in self._hook_after_move:
+                self._hook_after_move.discard(key_of(a.handle))
+                self._run_on_finish(a.handle)  # where the files are, then
         elif isinstance(a, lt.torrent_removed_alert):
             key = str(a.info_hashes.get_best())
-            self.handles.pop(key, None)
+            known = self.handles.get(key)
+            if known is not None and not known.is_valid():  # not the same torrent added again since
+                self.handles.pop(key, None)
+                self._status.pop(key, None)
             self._clean_up_folders(key, deleted=False)
         elif isinstance(a, (lt.torrent_deleted_alert, lt.torrent_delete_failed_alert)):
             self._clean_up_folders(str(a.info_hashes.get_best()), deleted=True)
@@ -694,20 +915,13 @@ class Engine:
                 self.port_mapped = True
             self.log(a.message())
 
-    def _write_atomically(self, target: Path, data: bytes, name: str) -> bool:
-        """Write via a temporary file, so a failure never leaves half a file.
-        Returns False (and logs why) if it couldn't be written."""
-        tmp = target.with_suffix(".tmp")
+    def _write_atomically(self, target: Path, data: bytes, name: str, backup: Path | None = None) -> bool:
+        """write_atomically(), logging a failure. Returns whether it worked."""
         try:
-            tmp.write_bytes(data)
-            os.replace(tmp, target)
+            write_atomically(target, data, backup)
             return True
         except OSError as e:
             self.log(tr("couldn't save {name}: {error}", name=name, error=e))
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
             return False
 
     def _clean_up_folders(self, key: str, deleted: bool) -> None:
@@ -746,8 +960,10 @@ class Engine:
         old = next((saved for saved, handle in self.handles.items() if handle == h), None)
         if old:
             self.handles[key] = self.handles.pop(old)
+            self._status.pop(old, None)
             self._old_resume_names[key] = self._old_resume_names.pop(old, old)
-            for index in (self._file_choices, self._destinations):
+            indexes: list[dict[str, Any]] = [self._file_choices, self._destinations, self.labels]
+            for index in indexes:
                 if old in index:
                     index[key] = index.pop(old)
         return key
@@ -756,6 +972,11 @@ class Engine:
         if h.is_valid():
             h.save_resume_data(lt.torrent_handle.save_info_dict)
             self._pending_saves += 1
+            self.changed(h)  # whatever is worth saving is worth showing now
+
+    def changed(self, h: lt.torrent_handle) -> None:
+        """Show this torrent's new state in the next statuses(), not a tick later."""
+        self._status.pop(key_of(h), None)
 
     def save_all(self) -> None:
         for key, h in self.handles.items():
@@ -795,24 +1016,28 @@ class Engine:
             folders.append(Path(self._destinations[key]))
         self._cleanup[key] = (folders, delete_files)
         self.ses.remove_torrent(h, lt.session.delete_files if delete_files else 0)
-        (self.torrents_dir / f"{key}.resume").unlink(missing_ok=True)
+        forget_files(self.torrents_dir, key)
         old_name = self._old_resume_names.pop(key, None)
         if old_name:
-            (self.torrents_dir / f"{old_name}.resume").unlink(missing_ok=True)
+            forget_files(self.torrents_dir, old_name)
         self.handles.pop(key, None)
+        self._status.pop(key, None)
         self._destinations.pop(key, None)
         self._file_choices.pop(key, None)
+        self.labels.pop(key, None)
+        self._hook_after_move.discard(key)
         self.disk_errors.pop(key, None)
         self._error_files.pop(key, None)
         self._unsaved.discard(key)
 
-    def enforce_seed_ratio(self) -> None:
-        """Stop seeding torrents that reached the ratio or the seeding time."""
+    def enforce_seed_ratio(self, statuses: list[lt.torrent_status] | None = None) -> None:
+        """Stop seeding torrents that reached the ratio or the seeding time.
+        `statuses`: ones already at hand (e.g. from statuses(cached=True))."""
         ratio, hours = self.cfg.seed_ratio, self.cfg.seed_hours
         if ratio is None and hours is None:
             return
-        for h in list(self.handles.values()):
-            st = h.status()
+        for st in self.statuses() if statuses is None else statuses:
+            h = st.handle
             if not st.is_seeding or is_stopped(st):
                 continue
             if ratio is not None and share_ratio(st) >= ratio:
@@ -862,6 +1087,39 @@ class Engine:
             h.move_storage(str(target), lt.move_flags_t.fail_if_exist)
         self.save_resume(h)
 
+    # -- labels ---------------------------------------------------------------
+    def label_folder(self, label: str) -> Path:
+        """Where torrents with this label are saved."""
+        folder = self.cfg.labels.get(label)
+        return Path(folder).expanduser() if folder else self.cfg.save_path
+
+    def set_label(self, h: lt.torrent_handle, label: str) -> bool:
+        """Give a torrent a label ("" for none). If the label has its own folder,
+        the torrent's files move there. Returns whether they are moving."""
+        key = key_of(h)
+        if label:
+            self.labels[key] = label
+        else:
+            self.labels.pop(key, None)
+        folder = self.cfg.labels.get(label)
+        moving = False
+        if folder:
+            target = Path(folder).expanduser().resolve()
+            here = self.destination(h).resolve()
+            moving = target not in (here, here.parent)
+        if moving:
+            self.move(h, target)
+        else:
+            self.save_resume(h)
+        return moving
+
+    def drop_label(self, label: str) -> None:
+        """A label was deleted: its torrents keep their files and lose the label."""
+        for key, h in list(self.handles.items()):
+            if self.labels.get(key) == label:
+                self.labels.pop(key)
+                self.save_resume(h)
+
     def error_text(self, st: lt.torrent_status) -> str:
         """Why this torrent stopped, or "" if nothing is wrong with it."""
         return error_text(st, self.disk_errors.get(str(st.info_hashes.get_best())))
@@ -870,8 +1128,9 @@ class Engine:
         """The name of the file the problem is with, or "" if not known."""
         key = str(st.info_hashes.get_best())
         h = self.handles.get(key)
-        if st.errc.value() and st.error_file >= 0 and h is not None and st.has_metadata:
-            fs = h.torrent_file().files()
+        ti = h.torrent_file() if h is not None and st.has_metadata else None
+        if st.errc.value() and st.error_file >= 0 and ti is not None:
+            fs = ti.files()
             if st.error_file < fs.num_files():
                 return Path(fs.file_path(st.error_file)).name
         return self._error_files.get(key, "") if has_error(st) else ""
@@ -881,19 +1140,49 @@ class Engine:
         moves to when it finishes."""
         return Path(self._destinations.get(key_of(h)) or h.status().save_path)
 
-    def _move_to_destination(self, h: lt.torrent_handle) -> None:
+    def _finished(self, h: lt.torrent_handle) -> None:
+        """A download is complete: move it to its folder, then run on_finish.
+        Only for data downloaded in this run, not a torrent that was already
+        complete when Avilys started or whose files were checked again."""
+        moving = self._move_to_destination(h)
+        if not self.cfg.on_finish.strip() or h.status().total_payload_download == 0:
+            return
+        if moving:
+            self._hook_after_move.add(key_of(h))
+        else:
+            self._run_on_finish(h)
+
+    def _run_on_finish(self, h: lt.torrent_handle) -> None:
+        st = h.status()
+        folder = Path(st.save_path)
+        values = {"name": st.name, "path": str(folder / st.name), "folder": str(folder),
+                  "hash": key_of(h), "label": self.labels.get(key_of(h), "")}
+        try:
+            args = hook_command(self.cfg.on_finish, values)
+            if not args:
+                return
+            run_detached(args, cwd=folder if folder.is_dir() else None)
+        except (ValueError, OSError) as e:
+            self.log(tr("couldn't run the command for finished downloads: {error}", error=e))
+            return
+        self.hooks_run.append(args)
+        self.log(tr("ran {program} for {name}", program=Path(args[0]).name, name=st.name))
+
+    def _move_to_destination(self, h: lt.torrent_handle) -> bool:
+        """Returns whether the files are on their way (a storage_moved alert follows)."""
         dest = self._destinations.get(key_of(h))
         if not dest:
-            return
+            return False
         if Path(h.status().save_path) == Path(dest):
             del self._destinations[key_of(h)]
-            return
+            return False
         try:
             Path(dest).mkdir(parents=True, exist_ok=True)
         except OSError as e:
             self.log(tr("couldn't move files: {error}", error=e))
-            return
+            return False
         h.move_storage(dest, lt.move_flags_t.fail_if_exist)  # storage_moved_alert clears the entry
+        return True
 
     # -- is the port reachable? ---------------------------------------------------
     def _note_connections(self, incoming: bool, peers: int, now: float | None = None) -> None:
@@ -928,8 +1217,31 @@ class Engine:
         """Ask for a session_stats_alert (updates dht_nodes on the next pump)."""
         self.ses.post_session_stats()
 
-    def statuses(self) -> list[lt.torrent_status]:
-        return [h.status() for h in self.handles.values() if h.is_valid()]
+    def statuses(self, cached: bool = False) -> list[lt.torrent_status]:
+        """Every torrent's status, asked for now.
+
+        cached: for a view refreshed on a timer, which must call pump() in
+        between. Returns what libtorrent last reported, up to a tick old, and
+        asks for what changes by the next call (a state_update_alert), so
+        torrents that didn't change cost nothing."""
+        if not cached:
+            return [h.status() for h in self.handles.values() if h.is_valid()]
+        out = self._current_statuses()
+        self._fresh.clear()
+        self.ses.post_torrent_updates(LIST_FLAGS)
+        return out
+
+    def _current_statuses(self) -> list[lt.torrent_status]:
+        out = []
+        for key, h in self.handles.items():
+            if not h.is_valid():
+                continue
+            st = self._status.get(key)
+            if st is None or st.handle != h:  # new, re-keyed, or just changed by us
+                st = self._status[key] = h.status(LIST_FLAGS)
+                self._fresh.add(key)
+            out.append(st)
+        return out
 
     def shutdown(self, timeout: float = 10.0) -> None:
         """Pause, flush resume data for every torrent, save DHT state."""
@@ -947,17 +1259,18 @@ class Engine:
 # -- offline helpers (no session needed) --------------------------------
 def saved_torrents(state_dir: Path) -> list[tuple[str, lt.add_torrent_params]]:
     out = []
-    for f in sorted((state_dir / "torrents").glob("*.resume")):
+    for stem, files in resume_files(state_dir / "torrents").items():
         try:
-            out.append((f.stem, lt.read_resume_data(f.read_bytes())))
+            out.append((stem, read_resume(files)[1]))
         except Exception:
             continue
     return out
 
 
 def forget(state_dir: Path, prefix: str) -> list[str]:
-    """Delete resume files whose info-hash starts with `prefix`."""
-    matches = [f for f in (state_dir / "torrents").glob("*.resume") if f.stem.startswith(prefix.lower())]
-    for f in matches:
-        f.unlink()
-    return [f.stem for f in matches]
+    """Delete the resume files (and backups) whose info-hash starts with `prefix`."""
+    torrents_dir = state_dir / "torrents"
+    keys = [k for k in resume_files(torrents_dir) if k.startswith(prefix.lower())]
+    for key in keys:
+        forget_files(torrents_dir, key)
+    return keys

@@ -14,6 +14,7 @@ import time
 import urllib.request
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from . import net
 from .i18n import tr
@@ -21,7 +22,7 @@ from .i18n import tr
 try:
     import maxminddb
 except ImportError:  # optional: no flags, everything else works
-    maxminddb = None
+    maxminddb = None  # type: ignore[assignment]
 
 FILE = "dbip-country-lite.mmdb"
 BUNDLED = Path(__file__).resolve().parent / "data" / FILE
@@ -42,7 +43,7 @@ class GeoIP:
     def __init__(self, state_dir: Path, bundled: Path = BUNDLED):
         self.downloaded = Path(state_dir) / FILE
         self.bundled = bundled
-        self.reader = None
+        self.reader: Any = None  # a maxminddb Reader once a database is loaded
         self._lock = threading.Lock()
         self.updating = False
         self.reload()
@@ -74,7 +75,8 @@ class GeoIP:
             return None
         return (time.time() - self.reader.metadata().build_epoch) / 86400
 
-    @lru_cache(maxsize=4096)
+    # One GeoIP lives as long as the window, so the cache keeping it alive is fine.
+    @lru_cache(maxsize=4096)  # noqa: B019
     def country(self, ip: str) -> tuple[str, str] | None:
         """('lt', 'Lithuania') for an address, or None if unknown."""
         with self._lock:

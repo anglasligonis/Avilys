@@ -8,10 +8,10 @@ from urllib.parse import quote
 
 import libtorrent as lt
 import pytest
+from test_engine import engine, seeding_pair, wait_for
 
 from avilys import cli, config, display
 from avilys.engine import ALERT_MASK, CHOOSE_KEY, Config, build_settings
-from test_engine import engine, seeding_pair, wait_for
 
 
 @pytest.mark.parametrize("staged", [False, True])

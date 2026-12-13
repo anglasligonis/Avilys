@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,18 +8,37 @@ version = "1.4.1"
 description = "A small BitTorrent client built on libtorrent: torrents, magnets, DHT, uTP, encryption, seeding."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["bittorrent", "torrent", "magnet", "libtorrent", "p2p"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Environment :: X11 Applications :: Qt",
+    "Intended Audience :: End Users/Desktop",
+    "Natural Language :: English",
+    "Natural Language :: Lithuanian",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Communications :: File Sharing",
+]
 dependencies = ["libtorrent>=2.0.15,<2.1"]
+
+[project.urls]
+Homepage = "https://github.com/anglasligonis/Avilys"
+Issues = "https://github.com/anglasligonis/Avilys/issues"
+Releases = "https://github.com/anglasligonis/Avilys/releases"
 
 [project.optional-dependencies]
 gui = ["PySide6-Essentials>=6.6", "maxminddb>=2.6"]
-dev = ["pytest>=8", "PySide6-Essentials>=6.6", "maxminddb>=2.6", "mmdb-writer>=0.2"]
+dev = ["pytest>=8", "pytest-cov>=5", "PySide6-Essentials>=6.6", "maxminddb>=2.6", "mmdb-writer>=0.2"]
 
 [project.scripts]
 avilys = "avilys.cli:main"
 
 [project.gui-scripts]
-avilys-gui = "avilys.gui.app:main"
+avilys-gui = "avilys.cli:gui_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -30,3 +49,46 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["avilys"]
+branch = true
+patch = ["subprocess"]  # count the second launch in the single-instance test too
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+# A floor a little below today's figure, so coverage can't quietly slide
+fail_under = 78
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["packaging/build"]
+
+[tool.ruff.lint]
+# pyflakes, pycodestyle, import order, likely bugs (bugbear), newer syntax
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# Style sheets and translations: long strings read better unbroken
+"src/avilys/gui/theme.py" = ["E501"]
+"src/avilys/translations/*.py" = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["avilys"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["src/avilys"]
+ignore_missing_imports = true
+check_untyped_defs = true
+# [x.pause() for x in handles] in a lambda is how the window does "for each"
+disable_error_code = ["func-returns-value"]
+
+[[tool.mypy.overrides]]
+# PySide6's stubs know neither the short enum names (Qt.UserRole, not only
+# Qt.ItemDataRole.UserRole) nor property keywords (QLabel(objectName=...)),
+# both of which PySide6 accepts and this code uses; and instance() may be None.
+module = ["avilys.gui.*"]
+disable_error_code = ["attr-defined", "call-arg", "call-overload", "union-attr"]

@@ -8,8 +8,19 @@ from pathlib import Path
 import libtorrent as lt
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
 )
 
 from .. import display
@@ -45,9 +56,13 @@ def free_space(path: Path) -> int | None:
 
 
 class AddTorrentDialog(QDialog):
-    def __init__(self, atp: lt.add_torrent_params, save_path: Path, parent=None, choosing: bool = False):
-        """choosing=True: a magnet's file list just arrived; pick its files."""
+    def __init__(self, atp: lt.add_torrent_params, save_path: Path, parent=None, choosing: bool = False,
+                 labels: dict[str, str] | None = None, label: str = "", default_folder: Path | None = None):
+        """choosing=True: a magnet's file list just arrived; pick its files.
+        labels: name -> folder ("" = default_folder), offered with `label` picked."""
         super().__init__(parent)
+        self._labels = labels or {}
+        self._default_folder = default_folder or save_path
         self.atp = atp
         self.ti = atp.ti
         self.choose_later = False
@@ -79,6 +94,21 @@ class AddTorrentDialog(QDialog):
         row.addWidget(self.save_path, 1)
         row.addWidget(browse)
         layout.addLayout(row)
+
+        self.label_box = QComboBox()
+        self.label_box.setAccessibleName(tr("Label"))
+        self.label_box.addItem(tr("No label"), "")
+        for label_name in sorted(self._labels, key=str.casefold):
+            self.label_box.addItem(label_name, label_name)
+        self.label_box.setCurrentIndex(max(self.label_box.findData(label), 0))
+        self._label_was = self.label()
+        self.label_box.currentIndexChanged.connect(self._label_changed)
+        if self._labels and not choosing:
+            row = QHBoxLayout()
+            row.addWidget(QLabel(tr("Label")))
+            row.addWidget(self.label_box)
+            row.addStretch(1)
+            layout.addLayout(row)
 
         self.tree: QTreeWidget | None = None
         self.files = real_files(self.ti) if self.ti is not None else []
@@ -136,9 +166,11 @@ class AddTorrentDialog(QDialog):
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         header.setStretchLastSection(False)
-        fs = self.ti.files()
-        for i in sorted(self.files, key=lambda i: display_path(self.ti, i).lower()):
-            item = QTreeWidgetItem([display_path(self.ti, i), display.size(fs.file_size(i))])
+        ti = self.ti
+        assert ti is not None  # only torrents with a file list get one
+        fs = ti.files()
+        for i in sorted(self.files, key=lambda i: display_path(ti, i).lower()):
+            item = QTreeWidgetItem([display_path(ti, i), display.size(fs.file_size(i))])
             item.setIcon(0, icons.icon(icons.file_kind(fs.file_path(i), 1), theme.current["muted"]))
             item.setData(0, Qt.UserRole, i)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
@@ -193,6 +225,18 @@ class AddTorrentDialog(QDialog):
         path = QFileDialog.getExistingDirectory(self, tr("Save to"), self.save_path.text())
         if path:
             self.save_path.setText(path)
+
+    def label(self) -> str:
+        return self.label_box.currentData() or ""
+
+    def _folder_of(self, label: str) -> str:
+        return str(Path(self._labels.get(label) or self._default_folder).expanduser())
+
+    def _label_changed(self) -> None:
+        """Follow the label's folder, unless a folder was typed or picked by hand."""
+        if Path(self.save_path.text()).expanduser() == Path(self._folder_of(self._label_was)):
+            self.save_path.setText(self._folder_of(self.label()))
+        self._label_was = self.label()
 
     def result_params(self) -> tuple[lt.add_torrent_params, Path]:
         """The params with file choices applied, and the chosen save folder."""

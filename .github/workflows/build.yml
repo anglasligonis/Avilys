@@ -41,12 +41,88 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y $QT_LINUX_DEPS
       - run: pip install -e ".[dev]"
-      - run: pytest -q
+      - if: runner.os != 'Linux'
+        run: pytest -q
         env:
           QT_QPA_PLATFORM: offscreen
+      # On Linux, measure which lines the tests reach (settings in pyproject.toml).
+      # The table goes to the run's summary page, coverage.xml to its artifacts.
+      - if: runner.os == 'Linux'
+        run: |
+          pytest -q --cov --cov-report=term --cov-report=xml
+          coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
+        env:
+          QT_QPA_PLATFORM: offscreen
+      - if: runner.os == 'Linux' && always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage
+          path: coverage.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+  lint:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install -e ".[dev]" ruff==0.17.7 mypy==2.4.1
+      - name: ruff (pyflakes, pycodestyle, import order, bugbear, pyupgrade)
+        run: ruff check --output-format=github .
+      - name: mypy
+        run: mypy
+
+  # The Python package (for pipx install avilys): sdist and wheel, checked,
+  # then installed with pipx on a machine without Qt to run the terminal version.
+  package:
+    needs: [test, lint]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install build==1.6.1 twine==7.0.0 pipx==1.21.3
+      - run: python -m build --outdir dist .
+      - run: twine check --strict dist/*
+      - name: Install the wheel with pipx and run the terminal version
+        run: |
+          # The runner's own pipx folder (/opt/pipx) is shared, and pipx refuses it
+          export PIPX_HOME="$RUNNER_TEMP/pipx" PIPX_BIN_DIR="$RUNNER_TEMP/pipx-bin"
+          export PATH="$PIPX_BIN_DIR:$PATH"
+          pipx install dist/*.whl
+          avilys --version
+          avilys --state-dir "$RUNNER_TEMP/state" list
+          # Without Qt the window explains what to install instead of crashing
+          if avilys-gui 2> err.txt; then exit 1; fi
+          grep -q "pipx inject avilys" err.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: python-package
+          path: dist/*
+          retention-days: 7
+
+  # Off until a maintainer sets the repository variable PUBLISH_TO_PYPI to
+  # "true" and adds this repository as a trusted publisher on pypi.org
+  # (environment "pypi"). No token is stored anywhere.
+  pypi:
+    if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_TO_PYPI == 'true'
+    needs: [package, windows, linux]
+    runs-on: ubuntu-22.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: python-package
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   windows:
-    needs: test
+    needs: [test, lint]
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -109,7 +185,7 @@ jobs:
           retention-days: 7  # keep builds you want in tagged releases instead
 
   linux:
-    needs: test
+    needs: [test, lint]
     runs-on: ubuntu-22.04  # oldest supported glibc we build on = widest compatibility
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -152,15 +228,21 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux]
+    needs: [windows, linux, package]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
+      # The installers and the Python package; not coverage.xml
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: avilys-*
           path: out
           merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: python-package
+          path: out
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: out/*

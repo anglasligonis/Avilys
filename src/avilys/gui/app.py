@@ -5,29 +5,59 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import functools
 import json
 import os
 import shutil
 import sys
 import time
 from pathlib import Path
+from typing import cast
 
 import libtorrent as lt
 from PySide6.QtCore import QByteArray, QLocale, QPointF, QSize, Qt, QTimer, QTranslator
 from PySide6.QtGui import (
-    QAction, QColor, QGuiApplication, QIcon, QKeySequence, QPainter, QPen, QPixmap,
+    QAction,
+    QColor,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
-    QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
-    QMessageBox, QSizePolicy, QSplitter, QSystemTrayIcon, QTableView, QToolBar,
-    QToolButton, QVBoxLayout, QWidget, QHBoxLayout,
+    QAbstractItemView,
+    QApplication,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QSizePolicy,
+    QSplitter,
+    QSystemTrayIcon,
+    QTableView,
+    QToolBar,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
 )
 
 from .. import __version__, config, display, i18n
 from ..engine import Config, Engine, already_added, has_error, key_of, parse_source
-from ..i18n import N_, qt_text, tr, trn
 from ..geoip import GeoIP
+from ..i18n import N_, qt_text, tr, trn
 from ..power import SleepBlocker
 from ..update import RELEASES_PAGE, Release, is_newer
 from . import autostart, files, theme
@@ -35,10 +65,19 @@ from .add_dialog import AddTorrentDialog
 from .details import DetailPane
 from .dialogs import SettingsDialog, adapter_address, confirm_remove, kib_box
 from .icons import icon
-from .updates import UpdateChecker
 from .models import (
-    COUNT_ROLE, FILTERS, FilterDelegate, FilterProxy, NameDelegate, ProgressDelegate, TorrentModel, category, key,
+    COUNT_ROLE,
+    FILTERS,
+    ICON_ROLE,
+    FilterDelegate,
+    FilterProxy,
+    NameDelegate,
+    ProgressDelegate,
+    TorrentModel,
+    category,
+    key,
 )
+from .updates import UpdateChecker
 from .widgets import DiskMeter, SpeedHistory, plain_text
 
 S = lt.torrent_status.states
@@ -46,7 +85,15 @@ S = lt.torrent_status.states
 ENCRYPTION_STATUS = {"prefer": N_("Encryption: preferred"), "require": N_("Encryption: required"),
                      "disable": N_("Encryption: off")}
 
+LABEL_FILTER_ROLE = Qt.UserRole + 10  # a label row's label: None = all, "" = none
+
 WINDOW_FILE = "window.json"  # size, position, column widths and sort order
+
+
+def fit_rows(view: QListWidget) -> None:
+    """As tall as its visible rows, so the next section follows right after."""
+    shown = sum(not view.item(i).isHidden() for i in range(view.count()))
+    view.setFixedHeight(view.sizeHintForRow(0) * shown + 2 * view.frameWidth() + 4)
 
 
 class MainWindow(QMainWindow):
@@ -73,6 +120,8 @@ class MainWindow(QMainWindow):
         self._build_statusbar()
         self._build_tray()
         self._apply_icons()
+        if self.engine.unreadable:
+            QTimer.singleShot(0, self._report_unreadable)
         self._restore_layout()
         # The state is shown under each name, so its own column stays hidden
         # (its data still drives the filters and tests).
@@ -133,7 +182,8 @@ class MainWindow(QMainWindow):
         self.act_remove = QAction(tr("Remove"), self, shortcut=QKeySequence.Delete, triggered=self.remove_selected)
         self.act_settings = QAction(tr("Settings"), self, shortcut="Ctrl+,", triggered=self.open_settings)
         self.act_quit = QAction(tr("Quit Avilys"), self, shortcut=QKeySequence.Quit, triggered=self.quit)
-        self.act_about = QAction(tr("About Avilys"), self, shortcut=QKeySequence.HelpContents, triggered=self.show_about)
+        self.act_about = QAction(tr("About Avilys"), self, shortcut=QKeySequence.HelpContents,
+                                 triggered=self.show_about)
         self.addAction(self.act_quit)
         self.addAction(self.act_about)
         tb.addAction(self.act_add)
@@ -192,11 +242,23 @@ class MainWindow(QMainWindow):
         sl.setContentsMargins(0, 0, 0, 10)
         sl.setSpacing(0)
         sl.addWidget(QLabel(tr("Status").upper(), objectName="section"))
-        sl.addWidget(self.filters, 1)
+        sl.addWidget(self.filters)
+        # Labels: "All", "No label", then each label. Hidden until there is one.
+        self.label_title = QLabel(tr("Labels").upper(), objectName="section")
+        self.label_filters = QListWidget(objectName="filters")
+        self.label_filters.setItemDelegate(FilterDelegate(self.label_filters))
+        self.label_filters.setMouseTracking(True)
+        self.label_filters.setAccessibleName(tr("Labels"))
+        self.label_filters.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.label_filters.customContextMenuRequested.connect(self._label_menu)
+        sl.addWidget(self.label_title)
+        sl.addWidget(self.label_filters)
+        sl.addStretch(1)
         sl.addWidget(self.disk)
 
         self.model = TorrentModel(self)
         self.model.explain = self.engine.error_text
+        self.model.labels = self.engine.labels
         self.proxy = FilterProxy(self)
         self.proxy.setSourceModel(self.model)
         self.table = QTableView()
@@ -217,7 +279,7 @@ class MainWindow(QMainWindow):
         header.setHighlightSections(False)
         header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, width in zip(range(1, 9), (84, 180, 150, 96, 88, 92, 64, 88)):
+        for col, width in zip(range(1, 9), (84, 180, 150, 96, 88, 92, 64, 88), strict=True):
             header.resizeSection(col, width)
         self.table.doubleClicked.connect(self._toggle_row)
 
@@ -242,6 +304,9 @@ class MainWindow(QMainWindow):
 
         self.filters.currentItemChanged.connect(
             lambda item, _: self.proxy.set_categories(FILTERS[item.data(Qt.UserRole)]) if item else None)
+        self.label_filters.currentItemChanged.connect(
+            lambda item, _: self.proxy.set_label(item.data(LABEL_FILTER_ROLE) if item else None))
+        self._fill_label_filters()
         self.search.textChanged.connect(self.proxy.setFilterFixedString)
         self.table.selectionModel().selectionChanged.connect(self._selection_changed)
 
@@ -348,11 +413,11 @@ class MainWindow(QMainWindow):
         if self._shut_down:
             return
         self.engine.pump()  # so what we show matches the latest events (e.g. why a torrent stopped)
-        self.engine.enforce_seed_ratio()
+        statuses = self.engine.statuses(cached=True)
+        self.engine.enforce_seed_ratio(statuses)  # what it stops shows as stopped next time
         self.engine.request_stats()
         slow_before = self.engine.slow
         slow = self.engine.update_speed_mode()
-        statuses = self.engine.statuses()
         self.model.update(statuses)
         self.details.refresh()
         self._notify_finished(statuses)
@@ -386,6 +451,16 @@ class MainWindow(QMainWindow):
             if item.data(COUNT_ROLE) != n:
                 item.setData(COUNT_ROLE, n)
             item.setHidden(name == "Errors" and n == 0 and not item.isSelected())
+        fit_rows(self.filters)
+        if list(self.cfg.labels) != self._shown_labels:
+            self._fill_label_filters()
+        labels = [self.engine.labels.get(key(st), "") for st in statuses]
+        for i in range(self.label_filters.count()):
+            item = self.label_filters.item(i)
+            wanted = item.data(LABEL_FILTER_ROLE)
+            n = len(labels) if wanted is None else labels.count(wanted)
+            if item.data(COUNT_ROLE) != n:
+                item.setData(COUNT_ROLE, n)
 
         down = sum(s.download_payload_rate for s in statuses)
         up = sum(s.upload_payload_rate for s in statuses)
@@ -458,6 +533,13 @@ class MainWindow(QMainWindow):
             if k in errors and k not in self._errors:
                 self.notify(tr("Torrent stopped"), f"{st.name or k[:16]}: {errors[k]}")
         self._errors = errors
+
+    def _report_unreadable(self) -> None:
+        names = self.engine.unreadable
+        self.notify(
+            trn("{n} torrent couldn't be restored", "{n} torrents couldn't be restored", len(names)),
+            tr("Their saved state is damaged. The files are kept in {folder}, renamed *.corrupt.",
+               folder=str(self.engine.torrents_dir)))
 
     def notify(self, title: str, text: str) -> None:
         self.notifications.append((title, text))
@@ -559,12 +641,107 @@ class MainWindow(QMainWindow):
         seq.setChecked(bool(h.flags() & lt.torrent_flags.sequential_download))
         seq.setToolTip(tr("Download from the start of each file, so videos can be previewed sooner."))
         seq.toggled.connect(lambda on: [self.engine.set_sequential(x, on) for x in handles])
+        self._add_label_menu(menu, handles)
         menu.addAction(tr("Speed limits…"), lambda: self.ask_speed_limits(handles))
-        menu.addAction(tr("Check files again"), lambda: [x.force_recheck() for x in handles])
+        menu.addAction(tr("Check files again"), lambda: [(x.force_recheck(), self.engine.changed(x)) for x in handles])
         menu.addAction(tr("Announce now"), lambda: [x.force_reannounce() for x in handles])
         menu.addSeparator()
         menu.addAction(self.act_remove)
         menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    # -- labels -------------------------------------------------------------------
+    def _fill_label_filters(self) -> None:
+        """(Re)build the label list in the sidebar, keeping the selection."""
+        current = self.label_filters.currentItem()
+        keep = current.data(LABEL_FILTER_ROLE) if current else None
+        self.label_filters.blockSignals(True)
+        self.label_filters.clear()
+        names = sorted(self.cfg.labels, key=str.casefold)
+        rows = [(tr("All"), None, "all"), (tr("No label"), "", "tag")] + [(n, n, "tag") for n in names]
+        for text, value, icon_name in rows:
+            item = QListWidgetItem(text)
+            item.setData(Qt.UserRole, "label:" + (value or ""))  # never one of the status filters' names
+            item.setData(LABEL_FILTER_ROLE, value)
+            item.setData(ICON_ROLE, icon_name)
+            self.label_filters.addItem(item)
+        if keep is not None and keep not in ("", *names):
+            keep = None  # its label was deleted
+        values = [None, "", *names]
+        self.label_filters.setCurrentRow(values.index(keep))
+        self.label_filters.blockSignals(False)
+        self.proxy.set_label(keep)
+        self._shown_labels = list(self.cfg.labels)
+        for w in (self.label_title, self.label_filters):
+            w.setVisible(bool(names))
+        fit_rows(self.label_filters)
+
+    def _add_label_menu(self, menu: QMenu, handles) -> None:
+        sub = menu.addMenu(tr("Label"))
+        current = {self.engine.labels.get(key_of(h), "") for h in handles}
+        for text, value in [(tr("No label"), "")] + [(n, n) for n in sorted(self.cfg.labels, key=str.casefold)]:
+            act = sub.addAction(text, functools.partial(self.label_selected, handles, value))
+            act.setCheckable(True)
+            act.setChecked(current == {value})
+        sub.addSeparator()
+        sub.addAction(tr("New label…"), lambda: self.new_label(handles))
+
+    def label_selected(self, handles, label: str) -> None:
+        moving = [h for h in handles if self.engine.set_label(h, label)]
+        if moving:
+            self.statusBar().showMessage(trn(
+                "Moving {n} torrent to {folder}", "Moving {n} torrents to {folder}", len(moving),
+                folder=str(self.engine.label_folder(label))), 6000)
+        self.refresh()
+
+    def new_label(self, handles=()) -> str | None:
+        """Ask for a name and, optionally, a save folder. Returns the label made."""
+        name, ok = QInputDialog.getText(self, tr("New label"), tr("Name:"))
+        name = name.strip()
+        if not ok or not name:
+            return None
+        if name not in self.cfg.labels:
+            folder = self._ask_label_folder(name)
+            self.set_preferences(labels={**self.cfg.labels, name: folder})
+        if handles:
+            self.label_selected(handles, name)
+        self.refresh()
+        return name
+
+    def _ask_label_folder(self, name: str, current: str = "") -> str:
+        """A folder for this label's torrents, or "" for the usual save folder."""
+        answer = QMessageBox.question(
+            self, tr("New label"),
+            tr("Save torrents labelled “{name}” in a folder of their own?", name=name),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return current
+        folder = QFileDialog.getExistingDirectory(self, tr("Folder for “{name}”", name=name),
+                                                  current or str(self.cfg.save_path))
+        return folder or current
+
+    def _label_menu(self, pos) -> None:
+        item = self.label_filters.itemAt(pos)
+        name = item.data(LABEL_FILTER_ROLE) if item else None
+        menu = QMenu(self)
+        if name:
+            folder = self.cfg.labels.get(name, "")
+            menu.addAction(tr("Choose folder…"), lambda: self.set_label_folder(name, QFileDialog.getExistingDirectory(
+                self, tr("Folder for “{name}”", name=name), folder or str(self.cfg.save_path)) or folder))
+            if folder:
+                menu.addAction(tr("Use the usual save folder"), lambda: self.set_label_folder(name, ""))
+            menu.addAction(tr("Delete label"), lambda: self.delete_label(name))
+            menu.addSeparator()
+        menu.addAction(tr("New label…"), self.new_label)
+        menu.exec(self.label_filters.viewport().mapToGlobal(pos))
+
+    def set_label_folder(self, name: str, folder: str) -> None:
+        """New torrents with the label go there; ones already added stay put."""
+        self.set_preferences(labels={**self.cfg.labels, name: folder})
+
+    def delete_label(self, name: str) -> None:
+        self.engine.drop_label(name)
+        self.set_preferences(labels={k: v for k, v in self.cfg.labels.items() if k != name})
+        self.refresh()
 
     def retry(self, handles) -> None:
         """Clear the error and start again (after freeing disk space, say)."""
@@ -650,13 +827,16 @@ class MainWindow(QMainWindow):
                 atp = parse_source(src)
                 if self.engine.has(atp):
                     raise ValueError(already_added(atp))
-                save_path = self.cfg.save_path
+                label = self._label_for_new()
+                save_path = self.engine.label_folder(label)
                 reuse_existing = False
                 if ask:
-                    dlg = AddTorrentDialog(atp, save_path, self)
+                    dlg = AddTorrentDialog(atp, save_path, self, labels=self.cfg.labels, label=label,
+                                           default_folder=self.cfg.save_path)
                     if not dlg.exec():
                         continue
                     atp, save_path = dlg.result_params()
+                    label = dlg.label()
                     reuse_existing = dlg.reuse_existing.isChecked()
                     if dlg.dont_ask.isChecked():
                         self.set_preferences(confirm_add=False)
@@ -664,11 +844,18 @@ class MainWindow(QMainWindow):
                     choose = atp.ti is None and dlg.choose_later
                 else:
                     choose = False
-                self.engine.add_params(atp, save_path, choose_files=choose, reuse_existing=reuse_existing)
+                self.engine.add_params(atp, save_path, choose_files=choose, reuse_existing=reuse_existing,
+                                       label=label)
             except (ValueError, RuntimeError, OSError) as e:
                 errors.append(str(e))
         self.refresh()
         return errors
+
+    def _label_for_new(self) -> str:
+        """New torrents get the label picked in the sidebar, if one is."""
+        item = self.label_filters.currentItem()
+        value = item.data(LABEL_FILTER_ROLE) if item else None
+        return value if value in self.cfg.labels else ""
 
     def accept_from_other_launch(self, sources: list[str]) -> None:
         """Links from a second launch (e.g. a magnet link clicked in a browser)."""
@@ -919,7 +1106,7 @@ def app_icon() -> QIcon:
 def make_app(argv=None, theme_choice: str = "system", language: str = "en") -> QApplication:
     """language: "system", or a code from i18n.LANGUAGES. It is fixed for the
     life of the window, so a change in Settings applies at the next start."""
-    app = QApplication.instance() or QApplication(argv or sys.argv)
+    app = cast(QApplication, QApplication.instance() or QApplication(argv or sys.argv))
     install_language(app, language)
     app.setApplicationName("Avilys")
     app.setApplicationVersion(__version__)

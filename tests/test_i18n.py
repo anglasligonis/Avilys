@@ -141,10 +141,10 @@ def test_window_speaks_lithuanian(tmp_path):
     pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication, QDialogButtonBox
+    from test_gui import gui_config
 
     from avilys.gui.app import MainWindow, install_language, make_app
     from avilys.gui.dialogs import SettingsDialog
-    from test_gui import gui_config
 
     app = make_app([])
     try:

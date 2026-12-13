@@ -1,0 +1,2 @@
+# The sdist's tests need their shared fixtures
+include tests/conftest.py

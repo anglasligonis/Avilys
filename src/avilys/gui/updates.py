@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -19,7 +20,7 @@ class UpdateChecker(QObject):
         super().__init__(parent)
         self.url = update.LATEST_API  # swappable in tests
         # The address to send from (the adapter chosen in Settings); raises OSError if it's down
-        self.source = lambda: None
+        self.source: Callable[[], str | None] = lambda: None  # our address to use, if bound to one
         self.busy = False
         self.timer = QTimer(self, interval=update.CHECK_EVERY * 1000, timeout=lambda: self.check())
 

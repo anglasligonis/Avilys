@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 from collections import deque
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 
 from PySide6 import QtGui
@@ -30,7 +30,7 @@ FLAGS = Path(__file__).resolve().parent / "flags"
 HISTORY = 300  # seconds of speed history (5 minutes)
 
 
-@lru_cache(maxsize=None)
+@cache
 def flag_icon(code: str) -> QIcon | None:
     """A 20x15 flag (drawn at 2x) for an ISO country code, or None."""
     path = FLAGS / f"{code.lower()}.png"

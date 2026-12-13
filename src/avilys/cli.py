@@ -26,10 +26,28 @@ def kib(value: str) -> int:
     return int(float(value) * 1024)
 
 
+def proxy(value: str) -> dict:
+    """'socks5://[user:password@]host:port', 'http://…' or 'none' -> Config fields."""
+    from urllib.parse import unquote, urlsplit
+
+    if value == "none":
+        return {"proxy_type": "none", "proxy_host": ""}
+    u = urlsplit(value)
+    try:
+        port = u.port
+    except ValueError:
+        port = None
+    if u.scheme not in ("socks5", "http") or not u.hostname or port is None:
+        raise argparse.ArgumentTypeError("expected socks5://host:port, http://host:port or none")
+    return {"proxy_type": u.scheme, "proxy_host": u.hostname, "proxy_port": port,
+            "proxy_user": unquote(u.username or ""), "proxy_password": unquote(u.password or "")}
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="avilys", description="Avilys: a small BitTorrent client on libtorrent.")
     p.add_argument("--version", action="version", version=f"avilys {__version__} (libtorrent {lt.__version__})")
-    p.add_argument("--state-dir", type=Path, default=default_state_dir(), help="where resume data lives (default: %(default)s)")
+    p.add_argument("--state-dir", type=Path, default=default_state_dir(),
+                   help="where resume data lives (default: %(default)s)")
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("start", help="add torrents/magnets (optional) and run until Ctrl+C")
@@ -41,12 +59,22 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-utp", action="store_true")
     s.add_argument("--no-lsd", action="store_true", help="disable local peer discovery")
     s.add_argument("--no-port-mapping", action="store_true", help="disable UPnP / NAT-PMP")
-    s.add_argument("--allow-local-network", action="store_true", help="allow trackers, peers and web seeds on local addresses")
-    s.add_argument("--reuse-existing", action="store_true", help="use the selected folder directly; existing files may be overwritten")
+    s.add_argument("--allow-local-network", action="store_true",
+                   help="allow trackers, peers and web seeds on local addresses")
+    s.add_argument("--reuse-existing", action="store_true",
+                   help="use the selected folder directly; existing files may be overwritten")
+    s.add_argument("--proxy", type=proxy, metavar="URL",
+                   help="socks5://[user:password@]host:port, http://… or none "
+                        "(default: the desktop app's proxy setting)")
+    s.add_argument("--on-finish", metavar="COMMAND",
+                   help="run when a download finishes; %%N name, %%F file or folder, %%D its folder, "
+                        "%%I info-hash, %%L label (default: the desktop app's setting)")
     s.add_argument("--max-down", type=kib, default=0, metavar="KIB/S")
     s.add_argument("--max-up", type=kib, default=0, metavar="KIB/S")
-    s.add_argument("--seed-ratio", type=float, metavar="R", help="stop seeding a torrent once its ratio reaches R (0 = never seed)")
-    s.add_argument("--exit-when-done", action="store_true", help="quit once everything is downloaded (and has hit --seed-ratio, if set)")
+    s.add_argument("--seed-ratio", type=float, metavar="R",
+                   help="stop seeding a torrent once its ratio reaches R (0 = never seed)")
+    s.add_argument("--exit-when-done", action="store_true",
+                   help="quit once everything is downloaded (and has hit --seed-ratio, if set)")
     s.add_argument("--interval", type=float, default=1.0, help="screen refresh, seconds")
 
     sub.add_parser("gui", help="open the desktop window (needs: pip install 'avilys[gui]')")
@@ -55,6 +83,21 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("remove", help="forget a saved torrent (downloaded files are kept)")
     r.add_argument("info_hash", help="info-hash or a unique prefix of at least 6 characters")
     return p
+
+
+GUI_MISSING = ("avilys: the desktop window needs PySide6 ({error}). Install it with\n"
+               "  pip install 'avilys[gui]'   or, if Avilys came from pipx,\n"
+               "  pipx inject avilys PySide6-Essentials maxminddb")
+
+
+def gui_main() -> int:
+    """The avilys-gui command: the window, or a clear message without Qt."""
+    try:
+        from .gui.app import main as window
+    except ImportError as e:
+        print(GUI_MISSING.format(error=e), file=sys.stderr)
+        return 2
+    return window()
 
 
 def cmd_list(state_dir: Path) -> int:
@@ -94,6 +137,9 @@ def all_done(engine: Engine, seed_ratio: float | None) -> bool:
     return True
 
 
+PROXY_FIELDS = ("proxy_type", "proxy_host", "proxy_port", "proxy_user", "proxy_password", "proxy_peers")
+
+
 def _interrupt(*_):
     raise KeyboardInterrupt
 
@@ -107,6 +153,9 @@ def cmd_start(args) -> int:
         interface=saved.interface,
         allow_local_network=args.allow_local_network or saved.allow_local_network,
         blocklist=saved.blocklist,
+        **(args.proxy or {k: getattr(saved, k) for k in PROXY_FIELDS}),
+        on_finish=saved.on_finish if args.on_finish is None else args.on_finish,
+        labels=saved.labels,
         dht=not args.no_dht,
         utp=not args.no_utp,
         lsd=not args.no_lsd,
@@ -144,7 +193,7 @@ def cmd_start(args) -> int:
                 footer = "Ctrl+C to quit"
                 if engine.has_pending_file_choices():
                     footer = "Open the desktop app to choose pending files. " + footer
-                screen = display.render(engine.statuses(), engine.events, footer)
+                screen = display.render(engine.statuses(cached=True), engine.events, footer)
                 if tty:
                     sys.stdout.write("\x1b[H\x1b[J" + screen + "\n")
                 else:
@@ -170,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             from .gui.app import run
         except ImportError as e:
-            print(f"avilys: the GUI needs PySide6: pip install 'avilys[gui]' ({e})", file=sys.stderr)
+            print(GUI_MISSING.format(error=e), file=sys.stderr)
             return 2
         return run(args.state_dir)
     return cmd_start(args)
