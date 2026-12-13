@@ -41,9 +41,25 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y $QT_LINUX_DEPS
       - run: pip install -e ".[dev]"
-      - run: pytest -q
+      - if: runner.os != 'Linux'
+        run: pytest -q
         env:
           QT_QPA_PLATFORM: offscreen
+      # On Linux, measure which lines the tests reach (settings in pyproject.toml).
+      # The table goes to the run's summary page, coverage.xml to its artifacts.
+      - if: runner.os == 'Linux'
+        run: |
+          pytest -q --cov --cov-report=term --cov-report=xml
+          coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
+        env:
+          QT_QPA_PLATFORM: offscreen
+      - if: runner.os == 'Linux' && always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage
+          path: coverage.xml
+          if-no-files-found: ignore
+          retention-days: 7
 
   lint:
     runs-on: ubuntu-22.04

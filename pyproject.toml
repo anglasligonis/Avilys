@@ -13,7 +13,7 @@ dependencies = ["libtorrent>=2.0.15,<2.1"]
 
 [project.optional-dependencies]
 gui = ["PySide6-Essentials>=6.6", "maxminddb>=2.6"]
-dev = ["pytest>=8", "PySide6-Essentials>=6.6", "maxminddb>=2.6", "mmdb-writer>=0.2"]
+dev = ["pytest>=8", "pytest-cov>=5", "PySide6-Essentials>=6.6", "maxminddb>=2.6", "mmdb-writer>=0.2"]
 
 [project.scripts]
 avilys = "avilys.cli:main"
@@ -30,6 +30,17 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["avilys"]
+branch = true
+patch = ["subprocess"]  # count the second launch in the single-instance test too
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+# A floor a little below today's figure, so coverage can't quietly slide
+fail_under = 78
 
 [tool.ruff]
 line-length = 120
