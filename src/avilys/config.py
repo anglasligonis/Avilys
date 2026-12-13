@@ -16,7 +16,7 @@ SAVED = ("save_path", "listen", "dht", "utp", "lsd", "port_mapping", "encryption
          "alt_schedule", "alt_from", "alt_to", "interface", "allow_local_network", "blocklist", "incomplete_dir", "anonymous",
          "theme", "language", "close_to_tray", "confirm_add", "peer_countries", "prevent_sleep",
          "check_updates", "skipped_version", "proxy_type", "proxy_host", "proxy_port", "proxy_user",
-         "proxy_password", "proxy_peers", "labels")
+         "proxy_password", "proxy_peers", "labels", "on_finish")
 PATHS = ("watch_dir", "blocklist", "incomplete_dir")  # optional paths
 THEMES = ("system", "light", "dark")
 TIMES = ("alt_from", "alt_to")  # "HH:MM"

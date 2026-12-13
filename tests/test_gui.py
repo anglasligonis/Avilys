@@ -431,7 +431,9 @@ def test_settings_tabs_round_trip(tmp_path):
     assert dlg.proxy_host.isEnabled()
     dlg.proxy_host.setText(" 10.8.0.1 ")
     dlg.proxy_port.setValue(9050)
+    dlg.on_finish.setText('  notify-send "%N"  ')
     new = dlg.result_config()
+    assert new.on_finish == 'notify-send "%N"'
     assert (new.proxy_type, new.proxy_host, new.proxy_port) == ("socks5", "10.8.0.1", 9050)
     assert new.anonymous
     assert (new.seed_hours, new.watch_dir, new.active_seeds) == (12, None, -1)

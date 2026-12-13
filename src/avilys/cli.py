@@ -63,6 +63,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--proxy", type=proxy, metavar="URL",
                    help="socks5://[user:password@]host:port, http://… or none "
                         "(default: the desktop app's proxy setting)")
+    s.add_argument("--on-finish", metavar="COMMAND",
+                   help="run when a download finishes; %%N name, %%F file or folder, %%D its folder, "
+                        "%%I info-hash, %%L label (default: the desktop app's setting)")
     s.add_argument("--max-down", type=kib, default=0, metavar="KIB/S")
     s.add_argument("--max-up", type=kib, default=0, metavar="KIB/S")
     s.add_argument("--seed-ratio", type=float, metavar="R", help="stop seeding a torrent once its ratio reaches R (0 = never seed)")
@@ -131,6 +134,8 @@ def cmd_start(args) -> int:
         allow_local_network=args.allow_local_network or saved.allow_local_network,
         blocklist=saved.blocklist,
         **(args.proxy or {k: getattr(saved, k) for k in PROXY_FIELDS}),
+        on_finish=saved.on_finish if args.on_finish is None else args.on_finish,
+        labels=saved.labels,
         dht=not args.no_dht,
         utp=not args.no_utp,
         lsd=not args.no_lsd,

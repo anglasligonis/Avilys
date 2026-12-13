@@ -26,6 +26,9 @@ def plural(n: int) -> int:
 STRINGS = {
     # -- engine: errors and the event log ------------------------------------
     "restored {name} from its backup": "{name} atkurtas iš atsarginės kopijos",
+    "couldn't run the command for finished downloads: {error}":
+        "nepavyko paleisti komandos baigtiems atsisiuntimams: {error}",
+    "ran {program} for {name}": "paleista {program} torentui {name}",
     "country database updated": "šalių duomenų bazė atnaujinta",
     "network adapter {name} isn't connected": "tinklo adapteris {name} neprijungtas",
     "country database update failed: {error}": "nepavyko atnaujinti šalių duomenų bazės: {error}",
@@ -347,6 +350,15 @@ STRINGS = {
         "Jūsų IP adresą siuntėjai mato ir toliau: norėdami jį paslėpti, naudokite VPN. "
         "Kai kurie privatūs sekliai nepriima programų, kurių negali atpažinti.",
     "Privacy": "Privatumas",
+    "No command": "Jokios komandos",
+    "Command to run when a download finishes": "Komanda, vykdoma baigus atsisiuntimą",
+    "When finished, run": "Baigus, vykdyti",
+    "%N name, %F the downloaded file or folder, %D the folder it is in, "
+    "%I info-hash, %L label. Each stays one argument; no shell is used, so "
+    "for pipes or redirection run a script.":
+        "%N pavadinimas, %F atsisiųstas failas ar aplankas, %D aplankas, kuriame jis yra, "
+        "%I info maiša, %L žymė. Kiekvienas lieka vienu argumentu; komandų apvalkalas "
+        "nenaudojamas, tad kanalams ar nukreipimams paleiskite scenarijų.",
     "Labels": "Žymės",
     "Label": "Žymė",
     "No label": "Be žymės",

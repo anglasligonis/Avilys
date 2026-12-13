@@ -224,6 +224,9 @@ class SettingsDialog(QDialog):
         button_row.addStretch(1)
         dl.addLayout(button_row)
         self.refresh_default_status()
+        self.on_finish = QLineEdit(cfg.on_finish)
+        self.on_finish.setPlaceholderText(tr("No command"))
+        self.on_finish.setAccessibleName(tr("Command to run when a download finishes"))
         tabs.addTab(page(
             (tr("Save new downloads to"), folder_row(self.save_path, self, tr("Save downloads to"))),
             (tr("Unfinished"), self.incomplete_on),
@@ -232,6 +235,10 @@ class SettingsDialog(QDialog):
             (tr("Watch folder"), self.watch_on),
             ("", folder_row(self.watch_dir, self, tr("Watch folder"))),
             ("", hint(tr("Added files are renamed to .torrent.added, so each one is picked up once."))),
+            (tr("When finished, run"), self.on_finish),
+            ("", hint(tr("%N name, %F the downloaded file or folder, %D the folder it is in, "
+                         "%I info-hash, %L label. Each stays one argument; no shell is used, so "
+                         "for pipes or redirection run a script."))),
             (tr("Adding"), self.confirm_add),
             (tr("Window"), self.close_to_tray),
             ("", self.autostart),
@@ -490,6 +497,7 @@ class SettingsDialog(QDialog):
             check_updates=self.check_updates.isChecked(),
             watch_dir=Path(watch).expanduser() if self.watch_on.isChecked() and watch else None,
             confirm_add=self.confirm_add.isChecked(),
+            on_finish=self.on_finish.text().strip(),
             close_to_tray=self.close_to_tray.isChecked(),
             theme=self.theme.currentData(),
             language=self.language.currentData(),

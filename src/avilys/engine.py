@@ -8,8 +8,11 @@ import gzip
 import ipaddress
 import os
 import re
+import shlex
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -100,6 +103,8 @@ class Config:
     # Labels group torrents. Each has a save folder ("" = the usual one): new
     # torrents with the label go there, and labelling a torrent moves it there.
     labels: dict[str, str] = field(default_factory=dict)
+    # Run when a download finishes, e.g. 'notify-send "%N"'. See hook_command().
+    on_finish: str = ""
     # Desktop-window preferences (the engine ignores these)
     theme: str = "system"  # "system", "light" or "dark"
     language: str = "system"  # "system", or a code from i18n.LANGUAGES ("en", "lt")
@@ -481,6 +486,39 @@ def forget_files(torrents_dir: Path, key: str) -> None:
         (torrents_dir / f"{key}{suffix}").unlink(missing_ok=True)
 
 
+HOOK_FIELDS = {"%N": "name", "%F": "path", "%D": "folder", "%I": "hash", "%L": "label"}
+
+
+def hook_command(template: str, values: dict[str, str], windows: bool | None = None) -> list[str]:
+    """Split the user's command into arguments, then fill in the placeholders:
+    %N name, %F the downloaded file or folder, %D the folder it is in,
+    %I info-hash, %L label (%% is a literal %). Values stay whole arguments
+    and no shell sees them, so a torrent's name can't run commands of its own.
+    Raises ValueError for an unbalanced quote."""
+    windows = sys.platform == "win32" if windows is None else windows
+    lex = shlex.shlex(template, posix=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    if windows:  # backslashes are path separators there, not escapes
+        lex.escape = ""
+    args = list(lex)
+    pattern = re.compile("%[NFDIL%]")
+    return [pattern.sub(lambda m: "%" if m[0] == "%%" else values[HOOK_FIELDS[m[0]]], a) for a in args]
+
+
+def run_detached(args: list[str], cwd: Path | None = None) -> subprocess.Popen:
+    """Start a program without waiting for it, a console or our input."""
+    kwargs: dict = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    else:
+        kwargs["start_new_session"] = True  # Ctrl+C in our terminal doesn't reach it
+    proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, **kwargs)
+    threading.Thread(target=proc.wait, daemon=True).start()  # reap it when it ends
+    return proc
+
+
 def new_download_folder(parent: Path, key: str) -> Path:
     """Reserve a directory exclusively, including across Avilys processes."""
     parent = parent.expanduser().resolve()
@@ -534,6 +572,8 @@ class Engine:
         self._status: dict[str, lt.torrent_status] = {}
         self._fresh: set[str] = set()  # changed by us since the last update: asked directly
         self.labels: dict[str, str] = {}  # key -> its label
+        self._hook_after_move: set[str] = set()  # finished; run on_finish once the files arrive
+        self.hooks_run: list[list[str]] = []  # on_finish commands started (for tests and the log)
         self.unreadable: list[str] = []  # resume files that couldn't be read at start (renamed *.corrupt)
         self.marker = mark_downloaded  # swappable in tests
 
@@ -763,7 +803,7 @@ class Engine:
                 self._report_file_choice(key)
             elif key not in self._file_choices:
                 self.mark_files(a.handle)  # also covers files that were finished before a restart
-                self._move_to_destination(a.handle)
+                self._finished(a.handle)
             self.save_resume(a.handle)
         elif isinstance(a, lt.file_prio_alert):
             if a.handle.is_valid():
@@ -772,7 +812,7 @@ class Engine:
                     del self._file_choices[key]
                     if a.handle.status().is_finished:
                         self.mark_files(a.handle)
-                        self._move_to_destination(a.handle)
+                        self._finished(a.handle)
                     self.save_resume(a.handle)
         elif isinstance(a, lt.file_completed_alert):
             if a.handle.is_valid():
@@ -817,10 +857,16 @@ class Engine:
                 dest = self._destinations.get(key)
                 if dest and Path(a.handle.status().save_path) == Path(dest):
                     del self._destinations[key]  # it has arrived
+                if key in self._hook_after_move and key not in self._destinations:
+                    self._hook_after_move.discard(key)
+                    self._run_on_finish(a.handle)
                 self.mark_files(a.handle)  # a move to another drive copies files without the mark
                 self.save_resume(a.handle)
         elif isinstance(a, lt.storage_moved_failed_alert):
             self.log(tr("couldn't move files: {error}", error=a.message()))
+            if a.handle.is_valid() and key_of(a.handle) in self._hook_after_move:
+                self._hook_after_move.discard(key_of(a.handle))
+                self._run_on_finish(a.handle)  # where the files are, then
         elif isinstance(a, lt.torrent_removed_alert):
             key = str(a.info_hashes.get_best())
             self.handles.pop(key, None)
@@ -963,6 +1009,7 @@ class Engine:
         self._destinations.pop(key, None)
         self._file_choices.pop(key, None)
         self.labels.pop(key, None)
+        self._hook_after_move.discard(key)
         self.disk_errors.pop(key, None)
         self._error_files.pop(key, None)
         self._unsaved.discard(key)
@@ -1076,19 +1123,49 @@ class Engine:
         moves to when it finishes."""
         return Path(self._destinations.get(key_of(h)) or h.status().save_path)
 
-    def _move_to_destination(self, h: lt.torrent_handle) -> None:
+    def _finished(self, h: lt.torrent_handle) -> None:
+        """A download is complete: move it to its folder, then run on_finish.
+        Only for data downloaded in this run, not a torrent that was already
+        complete when Avilys started or whose files were checked again."""
+        moving = self._move_to_destination(h)
+        if not self.cfg.on_finish.strip() or h.status().total_payload_download == 0:
+            return
+        if moving:
+            self._hook_after_move.add(key_of(h))
+        else:
+            self._run_on_finish(h)
+
+    def _run_on_finish(self, h: lt.torrent_handle) -> None:
+        st = h.status()
+        folder = Path(st.save_path)
+        values = {"name": st.name, "path": str(folder / st.name), "folder": str(folder),
+                  "hash": key_of(h), "label": self.labels.get(key_of(h), "")}
+        try:
+            args = hook_command(self.cfg.on_finish, values)
+            if not args:
+                return
+            run_detached(args, cwd=folder if folder.is_dir() else None)
+        except (ValueError, OSError) as e:
+            self.log(tr("couldn't run the command for finished downloads: {error}", error=e))
+            return
+        self.hooks_run.append(args)
+        self.log(tr("ran {program} for {name}", program=Path(args[0]).name, name=st.name))
+
+    def _move_to_destination(self, h: lt.torrent_handle) -> bool:
+        """Returns whether the files are on their way (a storage_moved alert follows)."""
         dest = self._destinations.get(key_of(h))
         if not dest:
-            return
+            return False
         if Path(h.status().save_path) == Path(dest):
             del self._destinations[key_of(h)]
-            return
+            return False
         try:
             Path(dest).mkdir(parents=True, exist_ok=True)
         except OSError as e:
             self.log(tr("couldn't move files: {error}", error=e))
-            return
+            return False
         h.move_storage(dest, lt.move_flags_t.fail_if_exist)  # storage_moved_alert clears the entry
+        return True
 
     # -- is the port reachable? ---------------------------------------------------
     def _note_connections(self, incoming: bool, peers: int, now: float | None = None) -> None:

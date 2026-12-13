@@ -1034,3 +1034,50 @@ def test_labels_pick_the_folder_survive_a_restart_and_move_files(tmp_path):
     wait_for(eng, lambda: {key, magnet} <= eng.handles.keys())
     assert eng.labels == {}
     eng.shutdown()
+
+
+# -- on finish ------------------------------------------------------------
+def test_on_finish_arguments_are_never_a_shell_command():
+    from avilys.engine import hook_command
+
+    values = {"name": 'x"; rm -rf ~; echo "$(id)', "path": "/d/a b/x", "folder": "/d/a b", "hash": "ab12",
+              "label": ""}
+    assert hook_command('notify-send "Done: %N" %F', values, windows=False) == [
+        "notify-send", 'Done: x"; rm -rf ~; echo "$(id)', "/d/a b/x"]
+    assert hook_command("tool --hash=%I --label=%L 100%%", values, windows=False) == [
+        "tool", "--hash=ab12", "--label=", "100%"]
+    # Windows paths keep their backslashes
+    assert hook_command(r'"C:\Program Files\tool.exe" %D', values, windows=True) == [
+        r"C:\Program Files\tool.exe", "/d/a b"]
+    with pytest.raises(ValueError):
+        hook_command('unbalanced "quote', values, windows=False)
+
+
+def test_on_finish_runs_once_files_are_in_place(tmp_path):
+    import sys
+
+    out = tmp_path / "ran.txt"
+    script = tmp_path / "record.py"
+    script.write_text("import sys, pathlib\n"
+                      f"pathlib.Path({str(out)!r}).open('a').write(repr(sys.argv[1:]) + '\\n')\n")
+    command = f'"{sys.executable}" "{script}" "%N" %F %L'
+    seed_dir = tmp_path / "seeder" / "data"
+    seed_dir.mkdir(parents=True)
+    tfile = make_torrent(seed_dir, tmp_path / "t.torrent", size=128 * 1024)
+    seeder = engine(tmp_path, "seeder", on_finish=command)  # already complete: runs nothing
+    final = tmp_path / "leecher" / "done"
+    leecher = engine(tmp_path, "leecher", on_finish=command, incomplete_dir=tmp_path / "leecher" / "partial",
+                     labels={"Linux": str(final)})
+    seeder.add(str(tfile), reuse_existing=True)
+    from avilys.engine import parse_source
+    key = leecher.add_params(parse_source(str(tfile)), label="Linux")
+    wait_for(seeder, lambda: seeder.handles and key in leecher.handles
+             and seeder.statuses()[0].is_seeding, others=[leecher])
+    leecher.handles[key].connect_peer(("127.0.0.1", seeder.ses.listen_port()))
+    wait_for(leecher, lambda: out.exists() and out.read_text().count("\n") == 1, others=[seeder])
+    name, path, label = eval(out.read_text())
+    assert (name, label) == ("payload.bin", "Linux")
+    assert Path(path).parent.parent == final.resolve() and Path(path).is_file()  # moved out of partial/
+    assert seeder.hooks_run == []
+    leecher.shutdown()
+    seeder.shutdown()
