@@ -347,6 +347,23 @@ STRINGS = {
         "Jūsų IP adresą siuntėjai mato ir toliau: norėdami jį paslėpti, naudokite VPN. "
         "Kai kurie privatūs sekliai nepriima programų, kurių negali atpažinti.",
     "Privacy": "Privatumas",
+    "Labels": "Žymės",
+    "Label": "Žymė",
+    "No label": "Be žymės",
+    "New label…": "Nauja žymė…",
+    "New label": "Nauja žymė",
+    "Name:": "Pavadinimas:",
+    "Save torrents labelled “{name}” in a folder of their own?":
+        "Ar torentus su žyme „{name}“ saugoti atskirame aplanke?",
+    "Folder for “{name}”": "Aplankas žymei „{name}“",
+    "Choose folder…": "Pasirinkti aplanką…",
+    "Use the usual save folder": "Naudoti įprastą išsaugojimo aplanką",
+    "Delete label": "Ištrinti žymę",
+    "Moving {n} torrents to {folder}": [
+        "{n} torentas perkeliamas į {folder}",
+        "{n} torentai perkeliami į {folder}",
+        "{n} torentų perkeliama į {folder}",
+    ],
     "Proxy": "Tarpinis serveris",
     "Sign-in": "Prisijungimas",
     "None": "Nėra",

@@ -16,7 +16,7 @@ SAVED = ("save_path", "listen", "dht", "utp", "lsd", "port_mapping", "encryption
          "alt_schedule", "alt_from", "alt_to", "interface", "allow_local_network", "blocklist", "incomplete_dir", "anonymous",
          "theme", "language", "close_to_tray", "confirm_add", "peer_countries", "prevent_sleep",
          "check_updates", "skipped_version", "proxy_type", "proxy_host", "proxy_port", "proxy_user",
-         "proxy_password", "proxy_peers")
+         "proxy_password", "proxy_peers", "labels")
 PATHS = ("watch_dir", "blocklist", "incomplete_dir")  # optional paths
 THEMES = ("system", "light", "dark")
 TIMES = ("alt_from", "alt_to")  # "HH:MM"
@@ -35,6 +35,9 @@ def _valid(name: str, value, default) -> bool:
         return value is None or (isinstance(value, str) and value != "")
     if name == "save_path":
         return isinstance(value, str) and value != ""
+    if name == "labels":  # {"Movies": "/home/me/Movies", "Linux": ""}
+        return isinstance(value, dict) and all(
+            isinstance(k, str) and k.strip() and isinstance(v, str) for k, v in value.items())
     if name in TIMES:
         return parse_time(value) is not None
     if name in OPTIONAL_NUMBERS:

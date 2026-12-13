@@ -995,3 +995,42 @@ def test_trackers_go_through_the_proxy_by_name(tmp_path):
     wait_for(eng, lambda: ("tracker.example", 6969) in proxy.connects, timeout=15)
     eng.shutdown()
     proxy.close()
+
+
+# -- labels ---------------------------------------------------------------
+def test_labels_pick_the_folder_survive_a_restart_and_move_files(tmp_path):
+    movies, linux = tmp_path / "Movies", tmp_path / "Linux"
+    data = tmp_path / "src"
+    data.mkdir()
+    tfile = make_torrent(data, tmp_path / "t.torrent", size=64 * 1024)
+    labels = {"Movies": str(movies), "Linux": str(linux), "Misc": ""}
+    eng = engine(tmp_path, "l", labels=labels)
+    from avilys.engine import parse_source
+
+    key = eng.add_params(parse_source(str(tfile)), label="Movies")
+    magnet = eng.add_params(parse_source("magnet:?xt=urn:btih:" + "d" * 40), label="Misc")
+    wait_for(eng, lambda: {key, magnet} <= eng.handles.keys() and eng._pending_saves == 0)
+    h = eng.handles[key]
+    assert Path(h.status().save_path).parent == movies.resolve()
+    assert Path(eng.handles[magnet].status().save_path).parent == eng.cfg.save_path.resolve()
+    eng.shutdown()
+
+    eng = engine(tmp_path, "l", labels=labels)
+    eng.resume_all()
+    wait_for(eng, lambda: {key, magnet} <= eng.handles.keys())
+    assert eng.labels == {key: "Movies", magnet: "Misc"}
+    h = eng.handles[key]
+    assert not eng.set_label(h, "Movies")  # already there: nothing moves
+    assert eng.set_label(h, "Linux")  # its own folder: the files follow
+    wait_for(eng, lambda: Path(h.status().save_path).parent == linux.resolve())
+    assert not eng.set_label(h, "")  # no label: the files stay
+    assert key not in eng.labels and Path(h.status().save_path).parent == linux.resolve()
+    eng.drop_label("Misc")
+    assert eng.labels == {}
+    wait_for(eng, lambda: eng._pending_saves == 0)
+    eng.shutdown()
+    eng = engine(tmp_path, "l", labels=labels)
+    eng.resume_all()
+    wait_for(eng, lambda: {key, magnet} <= eng.handles.keys())
+    assert eng.labels == {}
+    eng.shutdown()

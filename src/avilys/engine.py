@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
 
@@ -97,6 +97,9 @@ class Config:
     proxy_user: str = ""  # empty: no sign-in
     proxy_password: str = ""
     proxy_peers: bool = True
+    # Labels group torrents. Each has a save folder ("" = the usual one): new
+    # torrents with the label go there, and labelling a torrent moves it there.
+    labels: dict[str, str] = field(default_factory=dict)
     # Desktop-window preferences (the engine ignores these)
     theme: str = "system"  # "system", "light" or "dark"
     language: str = "system"  # "system", or a code from i18n.LANGUAGES ("en", "lt")
@@ -126,6 +129,7 @@ LIST_FLAGS = int(lt.status_flags_t.query_distributed_copies) | 64 | 128
 # (set while they are still in the folder for unfinished downloads).
 DEST_KEY = b"avilys-destination"
 CHOOSE_KEY = b"avilys-choose-files"
+LABEL_KEY = b"avilys-label"
 
 # Libtorrent uses the same IP filter for resolved trackers, web seeds and peers.
 # Include IPv4-mapped and translation prefixes to cover alternate spellings.
@@ -529,6 +533,7 @@ class Engine:
         # changed (state_update_alert), so a quiet torrent costs nothing.
         self._status: dict[str, lt.torrent_status] = {}
         self._fresh: set[str] = set()  # changed by us since the last update: asked directly
+        self.labels: dict[str, str] = {}  # key -> its label
         self.unreadable: list[str] = []  # resume files that couldn't be read at start (renamed *.corrupt)
         self.marker = mark_downloaded  # swappable in tests
 
@@ -603,15 +608,18 @@ class Engine:
         return key in self.handles or key in self._adding
 
     def add_params(self, atp: lt.add_torrent_params, save_path: Path | None = None,
-                   choose_files: bool = False, *, reuse_existing: bool = False) -> str:
+                   choose_files: bool = False, *, reuse_existing: bool = False, label: str = "") -> str:
         """Add prepared params (maybe with file priorities set). Returns the key.
 
         choose_files: for a magnet link, download nothing once its file list
         arrives and report it in `files_ready`, so the user can pick files.
-        reuse_existing: explicitly permit writes to files under the chosen path."""
+        reuse_existing: explicitly permit writes to files under the chosen path.
+        label: one of cfg.labels; without a save_path, its folder is used."""
         if self.has(atp):
             raise ValueError(already_added(atp))
         key = params_key(atp)
+        if label:
+            save_path = save_path or self.label_folder(label)
         parent = Path(save_path or atp.save_path or self.cfg.save_path).expanduser().resolve()
         if reuse_existing:
             parent.mkdir(parents=True, exist_ok=True)
@@ -620,6 +628,8 @@ class Engine:
             self._isolate_download(atp, key, parent)
         atp.flags |= lt.torrent_flags.apply_ip_filter
         self._adding.add(key)
+        if label:
+            self.labels[key] = label
         if choose_files and atp.ti is None:
             self._wait_for_file_choice(atp, key)
         self.ses.async_add_torrent(atp)
@@ -695,6 +705,9 @@ class Engine:
                         self._destinations[key] = os.fsdecode(dest)
                     if entry.get(CHOOSE_KEY):
                         self._wait_for_file_choice(atp, key)
+                label = entry.get(LABEL_KEY)
+                if isinstance(label, bytes) and label:
+                    self.labels[key] = label.decode("utf-8", "replace")
             except Exception as e:
                 self.log(tr("skipping corrupt resume file {name}: {error}", name=used.name, error=e))
                 continue
@@ -728,6 +741,7 @@ class Engine:
             self._adding.discard(added_key)
             if a.error.value():
                 self._file_choices.pop(added_key, None)
+                self.labels.pop(added_key, None)
                 dest = self._destinations.pop(added_key, None)
                 remove_if_empty([Path(a.params.save_path), *([Path(dest)] if dest else [])])
                 self.log(tr("add failed: {error}", error=a.error.message()))
@@ -774,6 +788,8 @@ class Engine:
             entry[CHOOSE_KEY] = int(key in self._file_choices)
             if key in self._destinations:
                 entry[DEST_KEY] = os.fsencode(self._destinations[key])
+            if self.labels.get(key):
+                entry[LABEL_KEY] = self.labels[key].encode()
             data = lt.bencode(entry)
             target = self.torrents_dir / f"{key}{RESUME}"
             if not self._write_atomically(target, data, params_name(a.params),
@@ -885,7 +901,7 @@ class Engine:
             self.handles[key] = self.handles.pop(old)
             self._status.pop(old, None)
             self._old_resume_names[key] = self._old_resume_names.pop(old, old)
-            for index in (self._file_choices, self._destinations):
+            for index in (self._file_choices, self._destinations, self.labels):
                 if old in index:
                     index[key] = index.pop(old)
         return key
@@ -946,6 +962,7 @@ class Engine:
         self._status.pop(key, None)
         self._destinations.pop(key, None)
         self._file_choices.pop(key, None)
+        self.labels.pop(key, None)
         self.disk_errors.pop(key, None)
         self._error_files.pop(key, None)
         self._unsaved.discard(key)
@@ -1006,6 +1023,39 @@ class Engine:
             self._destinations.pop(key, None)
             h.move_storage(str(target), lt.move_flags_t.fail_if_exist)
         self.save_resume(h)
+
+    # -- labels ---------------------------------------------------------------
+    def label_folder(self, label: str) -> Path:
+        """Where torrents with this label are saved."""
+        folder = self.cfg.labels.get(label)
+        return Path(folder).expanduser() if folder else self.cfg.save_path
+
+    def set_label(self, h: lt.torrent_handle, label: str) -> bool:
+        """Give a torrent a label ("" for none). If the label has its own folder,
+        the torrent's files move there. Returns whether they are moving."""
+        key = key_of(h)
+        if label:
+            self.labels[key] = label
+        else:
+            self.labels.pop(key, None)
+        folder = self.cfg.labels.get(label)
+        moving = False
+        if folder:
+            target = Path(folder).expanduser().resolve()
+            here = self.destination(h).resolve()
+            moving = target not in (here, here.parent)
+        if moving:
+            self.move(h, target)
+        else:
+            self.save_resume(h)
+        return moving
+
+    def drop_label(self, label: str) -> None:
+        """A label was deleted: its torrents keep their files and lose the label."""
+        for key, h in list(self.handles.items()):
+            if self.labels.get(key) == label:
+                self.labels.pop(key)
+                self.save_resume(h)
 
     def error_text(self, st: lt.torrent_status) -> str:
         """Why this torrent stopped, or "" if nothing is wrong with it."""
