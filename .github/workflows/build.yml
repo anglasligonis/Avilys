@@ -89,6 +89,9 @@ jobs:
       - run: twine check --strict dist/*
       - name: Install the wheel with pipx and run the terminal version
         run: |
+          # The runner's own pipx folder (/opt/pipx) is shared, and pipx refuses it
+          export PIPX_HOME="$RUNNER_TEMP/pipx" PIPX_BIN_DIR="$RUNNER_TEMP/pipx-bin"
+          export PATH="$PIPX_BIN_DIR:$PATH"
           pipx install dist/*.whl
           avilys --version
           avilys --state-dir "$RUNNER_TEMP/state" list
