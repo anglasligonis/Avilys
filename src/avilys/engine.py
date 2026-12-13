@@ -360,6 +360,86 @@ def remove_if_empty(folders) -> None:
                 pass
 
 
+def write_atomically(target: Path, data: bytes, backup: Path | None = None) -> None:
+    """Replace `target` with `data` so that a crash or power cut leaves either
+    the old file or the new one, never half of one. The data reaches the disk
+    (fsync) before the rename. With `backup`, the previous file is kept there.
+    Raises OSError; the temporary file is cleaned up."""
+    tmp = target.with_suffix(".tmp")
+    new = not target.exists()
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if backup is not None and not new:
+            os.replace(target, backup)
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    if new:  # a new name lives in the folder: make that durable too
+        sync_folder(target.parent)
+
+
+def sync_folder(folder: Path) -> None:
+    """Flush a folder's entries to disk (POSIX; Windows can't open folders)."""
+    if sys.platform == "win32":
+        return
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+# A torrent's resume file, the previous copy kept beside it, and the name a
+# file gets once neither can be read (kept for a look, never loaded again).
+RESUME, BACKUP, CORRUPT = ".resume", ".resume.bak", ".corrupt"
+
+
+def resume_files(torrents_dir: Path) -> dict[str, list[Path]]:
+    """key -> the files to try, the resume file before its backup. A key with
+    only a backup is one whose save was cut off between the two renames."""
+    found: dict[str, list[Path]] = {}
+    for f in sorted(torrents_dir.glob("*" + RESUME)):
+        found.setdefault(f.name[:-len(RESUME)], []).append(f)
+    for f in sorted(torrents_dir.glob("*" + BACKUP)):
+        found.setdefault(f.name[:-len(BACKUP)], []).append(f)
+    return found
+
+
+def read_resume(files: list[Path]) -> tuple[Path, lt.add_torrent_params, dict]:
+    """Load the first of `files` that reads: (file, params, raw entry).
+    Raises the last error if none does."""
+    error: Exception = ValueError("no resume file")
+    for f in files:
+        try:
+            data = f.read_bytes()
+            atp = lt.read_resume_data(data)
+            entry = lt.bdecode(data)
+            if not isinstance(entry, dict):
+                raise ValueError("not a resume file")
+            return f, atp, entry
+        except (OSError, RuntimeError, ValueError) as e:
+            error = e
+    raise error
+
+
+def forget_files(torrents_dir: Path, key: str) -> None:
+    """Delete a torrent's resume file and its backup."""
+    for suffix in (RESUME, BACKUP):
+        (torrents_dir / f"{key}{suffix}").unlink(missing_ok=True)
+
+
 def new_download_folder(parent: Path, key: str) -> Path:
     """Reserve a directory exclusively, including across Avilys processes."""
     parent = parent.expanduser().resolve()
@@ -408,6 +488,7 @@ class Engine:
         # removed torrents -> (their reserved folders, files still being deleted?)
         self._cleanup: dict[str, tuple[list[Path], bool]] = {}
         self.files_ready: list[str] = []  # metadata arrived for these; the UI shows a file picker
+        self.unreadable: list[str] = []  # resume files that couldn't be read at start (renamed *.corrupt)
         self.marker = mark_downloaded  # swappable in tests
 
     def apply_config(self, cfg: Config) -> None:
@@ -539,13 +620,25 @@ class Engine:
         return bool(self._file_choices)
 
     def resume_all(self) -> int:
-        """Re-add every torrent saved by a previous run."""
+        """Re-add every torrent saved by a previous run. A resume file that
+        can't be read falls back to its backup; if that fails too, both are
+        renamed to *.corrupt and the torrent's name is added to `unreadable`."""
         count = 0
-        for f in sorted(self.torrents_dir.glob("*.resume")):
+        for stem, files in resume_files(self.torrents_dir).items():
             try:
-                data = f.read_bytes()
-                atp = lt.read_resume_data(data)
-                entry = lt.bdecode(data)
+                used, atp, entry = read_resume(files)
+            except Exception as e:
+                for f in files:
+                    try:
+                        f.replace(f.with_name(f.name + CORRUPT))
+                    except OSError:
+                        pass
+                self.unreadable.append(files[0].name)
+                self.log(tr("skipping corrupt resume file {name}: {error}", name=files[0].name, error=e))
+                continue
+            if used.name.endswith(BACKUP):
+                self.log(tr("restored {name} from its backup", name=params_name(atp)))
+            try:
                 dest = entry.get(DEST_KEY)
                 key = params_key(atp)
                 # Old unresolved magnets lack a saved choice. Use a fresh
@@ -562,12 +655,14 @@ class Engine:
                     if entry.get(CHOOSE_KEY):
                         self._wait_for_file_choice(atp, key)
             except Exception as e:
-                self.log(tr("skipping corrupt resume file {name}: {error}", name=f.name, error=e))
+                self.log(tr("skipping corrupt resume file {name}: {error}", name=used.name, error=e))
                 continue
             atp.flags |= lt.torrent_flags.apply_ip_filter
             self._adding.add(key)
-            if f.stem != key:
-                self._old_resume_names[key] = f.stem
+            if stem != key:
+                self._old_resume_names[key] = stem
+            elif used.name.endswith(BACKUP):
+                self._unsaved.add(key)  # write a fresh resume file at the next save
             self.ses.async_add_torrent(atp)
             count += 1
         return count
@@ -639,14 +734,15 @@ class Engine:
             if key in self._destinations:
                 entry[DEST_KEY] = os.fsencode(self._destinations[key])
             data = lt.bencode(entry)
-            target = self.torrents_dir / f"{key}.resume"
-            if not self._write_atomically(target, data, params_name(a.params)):
+            target = self.torrents_dir / f"{key}{RESUME}"
+            if not self._write_atomically(target, data, params_name(a.params),
+                                          backup=self.torrents_dir / f"{key}{BACKUP}"):
                 self._unsaved.add(key)  # e.g. a full disk: the next save_all() tries again
                 return
             self._unsaved.discard(key)
             old_name = self._old_resume_names.pop(key, None)
             if old_name:
-                (self.torrents_dir / f"{old_name}.resume").unlink(missing_ok=True)
+                forget_files(self.torrents_dir, old_name)
         elif isinstance(a, lt.save_resume_data_failed_alert):
             self._pending_saves -= 1
         elif isinstance(a, lt.storage_moved_alert):
@@ -694,20 +790,13 @@ class Engine:
                 self.port_mapped = True
             self.log(a.message())
 
-    def _write_atomically(self, target: Path, data: bytes, name: str) -> bool:
-        """Write via a temporary file, so a failure never leaves half a file.
-        Returns False (and logs why) if it couldn't be written."""
-        tmp = target.with_suffix(".tmp")
+    def _write_atomically(self, target: Path, data: bytes, name: str, backup: Path | None = None) -> bool:
+        """write_atomically(), logging a failure. Returns whether it worked."""
         try:
-            tmp.write_bytes(data)
-            os.replace(tmp, target)
+            write_atomically(target, data, backup)
             return True
         except OSError as e:
             self.log(tr("couldn't save {name}: {error}", name=name, error=e))
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
             return False
 
     def _clean_up_folders(self, key: str, deleted: bool) -> None:
@@ -795,10 +884,10 @@ class Engine:
             folders.append(Path(self._destinations[key]))
         self._cleanup[key] = (folders, delete_files)
         self.ses.remove_torrent(h, lt.session.delete_files if delete_files else 0)
-        (self.torrents_dir / f"{key}.resume").unlink(missing_ok=True)
+        forget_files(self.torrents_dir, key)
         old_name = self._old_resume_names.pop(key, None)
         if old_name:
-            (self.torrents_dir / f"{old_name}.resume").unlink(missing_ok=True)
+            forget_files(self.torrents_dir, old_name)
         self.handles.pop(key, None)
         self._destinations.pop(key, None)
         self._file_choices.pop(key, None)
@@ -947,17 +1036,18 @@ class Engine:
 # -- offline helpers (no session needed) --------------------------------
 def saved_torrents(state_dir: Path) -> list[tuple[str, lt.add_torrent_params]]:
     out = []
-    for f in sorted((state_dir / "torrents").glob("*.resume")):
+    for stem, files in resume_files(state_dir / "torrents").items():
         try:
-            out.append((f.stem, lt.read_resume_data(f.read_bytes())))
+            out.append((stem, read_resume(files)[1]))
         except Exception:
             continue
     return out
 
 
 def forget(state_dir: Path, prefix: str) -> list[str]:
-    """Delete resume files whose info-hash starts with `prefix`."""
-    matches = [f for f in (state_dir / "torrents").glob("*.resume") if f.stem.startswith(prefix.lower())]
-    for f in matches:
-        f.unlink()
-    return [f.stem for f in matches]
+    """Delete the resume files (and backups) whose info-hash starts with `prefix`."""
+    torrents_dir = state_dir / "torrents"
+    keys = [k for k in resume_files(torrents_dir) if k.startswith(prefix.lower())]
+    for key in keys:
+        forget_files(torrents_dir, key)
+    return keys

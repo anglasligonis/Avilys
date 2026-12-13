@@ -25,6 +25,7 @@ def plural(n: int) -> int:
 
 STRINGS = {
     # -- engine: errors and the event log ------------------------------------
+    "restored {name} from its backup": "{name} atkurtas iš atsarginės kopijos",
     "country database updated": "šalių duomenų bazė atnaujinta",
     "network adapter {name} isn't connected": "tinklo adapteris {name} neprijungtas",
     "country database update failed: {error}": "nepavyko atnaujinti šalių duomenų bazės: {error}",
@@ -200,6 +201,13 @@ STRINGS = {
     "{n} downloading": "atsiunčiama: {n}",
     "{n} seeding": "skleidžiama: {n}",
     "Torrent stopped": "Torentas sustabdytas",
+    "{n} torrents couldn't be restored": [
+        "Nepavyko atkurti {n} torento",
+        "Nepavyko atkurti {n} torentų",
+        "Nepavyko atkurti {n} torentų",
+    ],
+    "Their saved state is damaged. The files are kept in {folder}, renamed *.corrupt.":
+        "Jų išsaugota būsena sugadinta. Failai paliekami aplanke {folder}, pervadinti į *.corrupt.",
     "Avilys is still running": "Avilys tebeveikia",
     "Downloads continue in the background. Right-click the tray icon to quit.":
         "Atsiuntimai tęsiami fone. Norėdami užverti programą, spustelėkite dėklo piktogramą dešiniuoju pelės mygtuku.",

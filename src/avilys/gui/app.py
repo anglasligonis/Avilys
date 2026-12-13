@@ -73,6 +73,8 @@ class MainWindow(QMainWindow):
         self._build_statusbar()
         self._build_tray()
         self._apply_icons()
+        if self.engine.unreadable:
+            QTimer.singleShot(0, self._report_unreadable)
         self._restore_layout()
         # The state is shown under each name, so its own column stays hidden
         # (its data still drives the filters and tests).
@@ -458,6 +460,13 @@ class MainWindow(QMainWindow):
             if k in errors and k not in self._errors:
                 self.notify(tr("Torrent stopped"), f"{st.name or k[:16]}: {errors[k]}")
         self._errors = errors
+
+    def _report_unreadable(self) -> None:
+        names = self.engine.unreadable
+        self.notify(
+            trn("{n} torrent couldn't be restored", "{n} torrents couldn't be restored", len(names)),
+            tr("Their saved state is damaged. The files are kept in {folder}, renamed *.corrupt.",
+               folder=str(self.engine.torrents_dir)))
 
     def notify(self, title: str, text: str) -> None:
         self.notifications.append((title, text))

@@ -11,6 +11,7 @@ from pathlib import Path
 import libtorrent as lt
 import pytest
 
+from avilys import engine as engine_mod
 from avilys.engine import UTP_SOCKET, Config, Engine, forget, saved_torrents
 
 
@@ -181,15 +182,14 @@ def test_a_failed_resume_save_does_not_stop_other_events(tmp_path, monkeypatch):
     mode, end Avilys without saving. The save is tried again later."""
     eng = engine(tmp_path, "a")
     state = tmp_path / "a" / "state"
-    real_write = Path.write_bytes
     disk_full = True
 
-    def write_bytes(self, data):
-        if disk_full and self.suffix == ".tmp" and state in self.parents:
-            raise OSError(errno.ENOSPC, "No space left on device", str(self))
-        return real_write(self, data)
+    def full_open(path, mode="r", *args, **kwargs):  # resume and session files don't fit
+        if disk_full and "w" in mode and Path(path).suffix == ".tmp":
+            raise OSError(errno.ENOSPC, "No space left on device", str(path))
+        return open(path, mode, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "write_bytes", write_bytes)
+    monkeypatch.setattr(engine_mod, "open", full_open, raising=False)
     first = eng.add("magnet:?xt=urn:btih:" + "1" * 40 + "&dn=one")
     second = eng.add("magnet:?xt=urn:btih:" + "2" * 40 + "&dn=two")
     wait_for(eng, lambda: {first, second} <= eng.handles.keys() and eng._pending_saves == 0)
@@ -747,3 +747,75 @@ def test_downloads_carry_the_mark_of_the_web_on_windows(tmp_path):
         assert "ZoneId=3" in f.read()
     leecher.shutdown()
     seeder.shutdown()
+
+
+# -- resume files: backups and damaged files -----------------------------------
+def _saved_magnet(tmp_path, digit: str = "a"):
+    """A session that saved one magnet, shut down. Returns (state dir, key)."""
+    eng = engine(tmp_path, "r")
+    key = eng.add(f"magnet:?xt=urn:btih:{digit * 40}&dn=kept")
+    wait_for(eng, lambda: key in eng.handles and eng._pending_saves == 0)
+    eng.save_resume(eng.handles[key])  # a second save: the first becomes the backup
+    wait_for(eng, lambda: eng._pending_saves == 0)
+    eng.shutdown()
+    return tmp_path / "r" / "state", key
+
+
+def test_a_save_keeps_the_previous_resume_file_as_a_backup(tmp_path):
+    state, key = _saved_magnet(tmp_path)
+    torrents = state / "torrents"
+    assert (torrents / f"{key}.resume").is_file() and (torrents / f"{key}.resume.bak").is_file()
+    assert not list(torrents.glob("*.tmp"))
+    assert [k for k, _ in saved_torrents(state)] == [key]
+
+
+def test_a_damaged_resume_file_falls_back_to_its_backup(tmp_path):
+    state, key = _saved_magnet(tmp_path)
+    (state / "torrents" / f"{key}.resume").write_bytes(b"")  # e.g. a power cut on a lying disk
+    eng = engine(tmp_path, "r")
+    assert eng.resume_all() == 1 and eng.unreadable == []
+    wait_for(eng, lambda: key in eng.handles and eng._pending_saves == 0)
+    assert any("restored kept from its backup" in e for e in eng.events)
+    eng.save_all()  # it is written afresh
+    wait_for(eng, lambda: eng._pending_saves == 0)
+    assert lt.read_resume_data((state / "torrents" / f"{key}.resume").read_bytes())
+    eng.shutdown()
+
+
+def test_a_save_cut_off_between_the_renames_is_recovered(tmp_path):
+    state, key = _saved_magnet(tmp_path)
+    (state / "torrents" / f"{key}.resume").unlink()  # only the backup made it
+    eng = engine(tmp_path, "r")
+    assert eng.resume_all() == 1
+    wait_for(eng, lambda: key in eng.handles)
+    eng.shutdown()
+
+
+def test_unreadable_resume_files_are_set_aside_and_reported(tmp_path):
+    state, key = _saved_magnet(tmp_path)
+    torrents = state / "torrents"
+    for name in (f"{key}.resume", f"{key}.resume.bak"):
+        (torrents / name).write_bytes(b"not bencode")
+    eng = engine(tmp_path, "r")
+    assert eng.resume_all() == 0
+    assert eng.unreadable == [f"{key}.resume"]
+    assert sorted(f.name for f in torrents.iterdir()) == [f"{key}.resume.bak.corrupt", f"{key}.resume.corrupt"]
+    eng.shutdown()
+    assert engine(tmp_path, "r").resume_all() == 0  # never tried again
+
+
+def test_removing_a_torrent_also_deletes_its_backup(tmp_path):
+    state, key = _saved_magnet(tmp_path)
+    eng = engine(tmp_path, "r")
+    eng.resume_all()
+    wait_for(eng, lambda: key in eng.handles)
+    eng.remove(eng.handles[key])
+    assert list((state / "torrents").iterdir()) == []
+    eng.shutdown()
+    assert engine(tmp_path, "r").resume_all() == 0
+
+
+def test_forget_deletes_the_backup_too(tmp_path):
+    state, key = _saved_magnet(tmp_path)
+    assert forget(state, key[:8]) == [key]
+    assert list((state / "torrents").iterdir()) == []

@@ -6,7 +6,7 @@ import dataclasses
 import json
 from pathlib import Path
 
-from .engine import ENCRYPTION, Config, listen_port, parse_time
+from .engine import ENCRYPTION, Config, listen_port, parse_time, write_atomically
 from .i18n import LANGUAGES
 
 FILE = "settings.json"
@@ -84,10 +84,7 @@ def save(cfg: Config) -> None:
     for key in PATHS:
         data[key] = str(getattr(cfg, key)) if getattr(cfg, key) else None
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
-    path = cfg.state_dir / FILE
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    tmp.replace(path)
+    write_atomically(cfg.state_dir / FILE, json.dumps(data, indent=2).encode())
 
 
 def port_of(listen: str) -> int:

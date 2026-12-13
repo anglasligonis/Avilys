@@ -889,3 +889,16 @@ def test_names_from_torrents_are_shown_as_text_not_html(tmp_path, monkeypatch):
     assert all(f.textFormat() == Qt.PlainText for f in win.details.fields.values())
     win.quit()
 
+
+
+def test_window_reports_torrents_it_could_not_restore(tmp_path):
+    app = make_app([])
+    cfg = gui_config(tmp_path)
+    torrents = cfg.state_dir / "torrents"
+    torrents.mkdir(parents=True)
+    (torrents / ("e" * 40 + ".resume")).write_bytes(b"damaged")
+    win = MainWindow(cfg)
+    spin(app, lambda: win.notifications)
+    title, text = win.notifications[0]
+    assert title == "1 torrent couldn't be restored" and str(torrents) in text
+    win.quit()
