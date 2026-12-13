@@ -144,7 +144,7 @@ def cmd_start(args) -> int:
                 footer = "Ctrl+C to quit"
                 if engine.has_pending_file_choices():
                     footer = "Open the desktop app to choose pending files. " + footer
-                screen = display.render(engine.statuses(), engine.events, footer)
+                screen = display.render(engine.statuses(cached=True), engine.events, footer)
                 if tty:
                     sys.stdout.write("\x1b[H\x1b[J" + screen + "\n")
                 else:

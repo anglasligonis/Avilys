@@ -819,3 +819,27 @@ def test_forget_deletes_the_backup_too(tmp_path):
     state, key = _saved_magnet(tmp_path)
     assert forget(state, key[:8]) == [key]
     assert list((state / "torrents").iterdir()) == []
+
+
+def test_cached_statuses_follow_changes(tmp_path):
+    """The window's list uses statuses(cached=True): libtorrent reports only
+    torrents that changed. Changes made through the engine show at once."""
+    eng = engine(tmp_path, "c")
+    keys = [eng.add(f"magnet:?xt=urn:btih:{d * 40}&dn=t{d}") for d in "123"]
+    wait_for(eng, lambda: set(keys) <= eng.handles.keys())
+    first = eng.statuses(cached=True)
+    assert sorted(st.name for st in first) == ["t1", "t2", "t3"]
+    h = eng.handles[keys[0]]
+    eng.pause(h)  # shown paused straight away, not a tick later
+    (st,) = [st for st in eng.statuses(cached=True) if st.handle == h]
+    assert st.flags & lt.torrent_flags.paused
+
+    h.resume()  # behind the engine's back: arrives with the next update
+    def resumed():
+        (st,) = [st for st in eng.statuses(cached=True) if st.handle == h]
+        return not st.flags & lt.torrent_flags.paused
+    wait_for(eng, resumed)
+
+    eng.remove(eng.handles[keys[1]])
+    assert len(eng.statuses(cached=True)) == 2
+    eng.shutdown()

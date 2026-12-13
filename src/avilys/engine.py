@@ -110,6 +110,11 @@ FINGERPRINT = lt.default_settings().get("peer_fingerprint", "-LT2000-")
 INCOMING_METRIC = lt.find_metric_idx("net.has_incoming_connections")
 PEERS_METRIC = lt.find_metric_idx("peer.num_peers_connected")
 
+# What the torrent list asks libtorrent for: availability, name and save
+# folder, but not the piece bitfields or the torrent file (the Pieces tab asks
+# for its own). The bindings don't export query_name (64) or query_save_path (128).
+LIST_FLAGS = int(lt.status_flags_t.query_distributed_copies) | 64 | 128
+
 # Our own key in a torrent's resume file: where its files go once it finishes
 # (set while they are still in the folder for unfinished downloads).
 DEST_KEY = b"avilys-destination"
@@ -488,6 +493,10 @@ class Engine:
         # removed torrents -> (their reserved folders, files still being deleted?)
         self._cleanup: dict[str, tuple[list[Path], bool]] = {}
         self.files_ready: list[str] = []  # metadata arrived for these; the UI shows a file picker
+        # The latest status of each torrent. libtorrent sends only the ones that
+        # changed (state_update_alert), so a quiet torrent costs nothing.
+        self._status: dict[str, lt.torrent_status] = {}
+        self._fresh: set[str] = set()  # changed by us since the last update: asked directly
         self.unreadable: list[str] = []  # resume files that couldn't be read at start (renamed *.corrupt)
         self.marker = mark_downloaded  # swappable in tests
 
@@ -743,6 +752,12 @@ class Engine:
             old_name = self._old_resume_names.pop(key, None)
             if old_name:
                 forget_files(self.torrents_dir, old_name)
+        elif isinstance(a, lt.state_update_alert):
+            for st in a.status:
+                key = str(st.info_hashes.get_best())
+                # One we changed since asking would show its old state for a moment
+                if key in self.handles and key not in self._fresh:
+                    self._status[key] = st
         elif isinstance(a, lt.save_resume_data_failed_alert):
             self._pending_saves -= 1
         elif isinstance(a, lt.storage_moved_alert):
@@ -761,6 +776,7 @@ class Engine:
         elif isinstance(a, lt.torrent_removed_alert):
             key = str(a.info_hashes.get_best())
             self.handles.pop(key, None)
+            self._status.pop(key, None)
             self._clean_up_folders(key, deleted=False)
         elif isinstance(a, (lt.torrent_deleted_alert, lt.torrent_delete_failed_alert)):
             self._clean_up_folders(str(a.info_hashes.get_best()), deleted=True)
@@ -835,6 +851,7 @@ class Engine:
         old = next((saved for saved, handle in self.handles.items() if handle == h), None)
         if old:
             self.handles[key] = self.handles.pop(old)
+            self._status.pop(old, None)
             self._old_resume_names[key] = self._old_resume_names.pop(old, old)
             for index in (self._file_choices, self._destinations):
                 if old in index:
@@ -845,6 +862,11 @@ class Engine:
         if h.is_valid():
             h.save_resume_data(lt.torrent_handle.save_info_dict)
             self._pending_saves += 1
+            self.changed(h)  # whatever is worth saving is worth showing now
+
+    def changed(self, h: lt.torrent_handle) -> None:
+        """Show this torrent's new state in the next statuses(), not a tick later."""
+        self._status.pop(key_of(h), None)
 
     def save_all(self) -> None:
         for key, h in self.handles.items():
@@ -889,19 +911,21 @@ class Engine:
         if old_name:
             forget_files(self.torrents_dir, old_name)
         self.handles.pop(key, None)
+        self._status.pop(key, None)
         self._destinations.pop(key, None)
         self._file_choices.pop(key, None)
         self.disk_errors.pop(key, None)
         self._error_files.pop(key, None)
         self._unsaved.discard(key)
 
-    def enforce_seed_ratio(self) -> None:
-        """Stop seeding torrents that reached the ratio or the seeding time."""
+    def enforce_seed_ratio(self, statuses: list[lt.torrent_status] | None = None) -> None:
+        """Stop seeding torrents that reached the ratio or the seeding time.
+        `statuses`: ones already at hand (e.g. from statuses(cached=True))."""
         ratio, hours = self.cfg.seed_ratio, self.cfg.seed_hours
         if ratio is None and hours is None:
             return
-        for h in list(self.handles.values()):
-            st = h.status()
+        for st in self.statuses() if statuses is None else statuses:
+            h = st.handle
             if not st.is_seeding or is_stopped(st):
                 continue
             if ratio is not None and share_ratio(st) >= ratio:
@@ -1017,8 +1041,31 @@ class Engine:
         """Ask for a session_stats_alert (updates dht_nodes on the next pump)."""
         self.ses.post_session_stats()
 
-    def statuses(self) -> list[lt.torrent_status]:
-        return [h.status() for h in self.handles.values() if h.is_valid()]
+    def statuses(self, cached: bool = False) -> list[lt.torrent_status]:
+        """Every torrent's status, asked for now.
+
+        cached: for a view refreshed on a timer, which must call pump() in
+        between. Returns what libtorrent last reported, up to a tick old, and
+        asks for what changes by the next call (a state_update_alert), so
+        torrents that didn't change cost nothing."""
+        if not cached:
+            return [h.status() for h in self.handles.values() if h.is_valid()]
+        out = self._current_statuses()
+        self._fresh.clear()
+        self.ses.post_torrent_updates(LIST_FLAGS)
+        return out
+
+    def _current_statuses(self) -> list[lt.torrent_status]:
+        out = []
+        for key, h in self.handles.items():
+            if not h.is_valid():
+                continue
+            st = self._status.get(key)
+            if st is None or st.handle != h:  # new, re-keyed, or just changed by us
+                st = self._status[key] = h.status(LIST_FLAGS)
+                self._fresh.add(key)
+            out.append(st)
+        return out
 
     def shutdown(self, timeout: float = 10.0) -> None:
         """Pause, flush resume data for every torrent, save DHT state."""

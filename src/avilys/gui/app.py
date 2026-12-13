@@ -350,11 +350,11 @@ class MainWindow(QMainWindow):
         if self._shut_down:
             return
         self.engine.pump()  # so what we show matches the latest events (e.g. why a torrent stopped)
-        self.engine.enforce_seed_ratio()
+        statuses = self.engine.statuses(cached=True)
+        self.engine.enforce_seed_ratio(statuses)  # what it stops shows as stopped next time
         self.engine.request_stats()
         slow_before = self.engine.slow
         slow = self.engine.update_speed_mode()
-        statuses = self.engine.statuses()
         self.model.update(statuses)
         self.details.refresh()
         self._notify_finished(statuses)
@@ -569,7 +569,7 @@ class MainWindow(QMainWindow):
         seq.setToolTip(tr("Download from the start of each file, so videos can be previewed sooner."))
         seq.toggled.connect(lambda on: [self.engine.set_sequential(x, on) for x in handles])
         menu.addAction(tr("Speed limits…"), lambda: self.ask_speed_limits(handles))
-        menu.addAction(tr("Check files again"), lambda: [x.force_recheck() for x in handles])
+        menu.addAction(tr("Check files again"), lambda: [(x.force_recheck(), self.engine.changed(x)) for x in handles])
         menu.addAction(tr("Announce now"), lambda: [x.force_reannounce() for x in handles])
         menu.addSeparator()
         menu.addAction(self.act_remove)
