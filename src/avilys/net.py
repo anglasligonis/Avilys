@@ -29,7 +29,7 @@ def urlopen(req, timeout: float, source_address: str | None = None):
     class BoundHTTPS(urllib.request.HTTPSHandler):
         def https_open(self, r):
             return self.do_open(functools.partial(http.client.HTTPSConnection, source_address=src), r,
-                                context=self._context)
+                                context=self._context)  # type: ignore[attr-defined]
 
     # Subclasses replace urllib's default handlers for those schemes
     return urllib.request.build_opener(BoundHTTP, BoundHTTPS).open(req, timeout=timeout)

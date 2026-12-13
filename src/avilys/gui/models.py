@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import libtorrent as lt
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRectF, QSize, QSortFilterProxyModel, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter
@@ -86,7 +88,8 @@ class TorrentModel(QAbstractTableModel):
         self._keys: list[str] = []
         self._status: dict[str, lt.torrent_status] = {}
         self._kinds: dict[str, str] = {}  # torrent -> its icon (see icons.file_kind)
-        self.explain = error_text  # status -> why it stopped; the window plugs in the engine's
+        # status -> why it stopped; the window plugs in the engine's
+        self.explain: Callable[[lt.torrent_status], str] = error_text
         self.labels: dict[str, str] = {}  # key -> label; the window plugs in the engine's
 
     # -- updating, keeping row identity so selection survives refreshes --
@@ -120,10 +123,10 @@ class TorrentModel(QAbstractTableModel):
         return [self._status[k] for k in self._keys]
 
     # -- Qt model API ----------------------------------------------------
-    def rowCount(self, parent=QModelIndex()):
+    def rowCount(self, parent=QModelIndex()):  # noqa: B008 (Qt's own signature)
         return 0 if parent.isValid() else len(self._keys)
 
-    def columnCount(self, parent=QModelIndex()):
+    def columnCount(self, parent=QModelIndex()):  # noqa: B008
         return len(self.COLUMNS)
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
@@ -339,7 +342,8 @@ class FilterDelegate(QStyledItemDelegate):
             color = t["danger"]
         else:
             color = t["accent"] if selected else t["muted"]
-        icons.paint(painter, index.data(ICON_ROLE) or FILTER_ICONS.get(name, "all"), QRectF(r.left() + 10, r.center().y() - 8, 16, 16), color)
+        icon_rect = QRectF(r.left() + 10, r.center().y() - 8, 16, 16)
+        icons.paint(painter, index.data(ICON_ROLE) or FILTER_ICONS.get(name, "all"), icon_rect, color)
         font = QFont(option.font)
         if selected:
             font.setWeight(QFont.DemiBold)

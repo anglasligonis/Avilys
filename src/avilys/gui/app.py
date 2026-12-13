@@ -5,29 +5,59 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import functools
 import json
 import os
 import shutil
 import sys
 import time
 from pathlib import Path
+from typing import cast
 
 import libtorrent as lt
 from PySide6.QtCore import QByteArray, QLocale, QPointF, QSize, Qt, QTimer, QTranslator
 from PySide6.QtGui import (
-    QAction, QColor, QGuiApplication, QIcon, QKeySequence, QPainter, QPen, QPixmap,
+    QAction,
+    QColor,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
-    QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
-    QMessageBox, QSizePolicy, QSplitter, QSystemTrayIcon, QTableView, QToolBar,
-    QToolButton, QVBoxLayout, QWidget, QHBoxLayout,
+    QAbstractItemView,
+    QApplication,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QSizePolicy,
+    QSplitter,
+    QSystemTrayIcon,
+    QTableView,
+    QToolBar,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
 )
 
 from .. import __version__, config, display, i18n
 from ..engine import Config, Engine, already_added, has_error, key_of, parse_source
-from ..i18n import N_, qt_text, tr, trn
 from ..geoip import GeoIP
+from ..i18n import N_, qt_text, tr, trn
 from ..power import SleepBlocker
 from ..update import RELEASES_PAGE, Release, is_newer
 from . import autostart, files, theme
@@ -35,11 +65,19 @@ from .add_dialog import AddTorrentDialog
 from .details import DetailPane
 from .dialogs import SettingsDialog, adapter_address, confirm_remove, kib_box
 from .icons import icon
-from .updates import UpdateChecker
 from .models import (
-    COUNT_ROLE, FILTERS, ICON_ROLE, FilterDelegate, FilterProxy, NameDelegate, ProgressDelegate, TorrentModel,
-    category, key,
+    COUNT_ROLE,
+    FILTERS,
+    ICON_ROLE,
+    FilterDelegate,
+    FilterProxy,
+    NameDelegate,
+    ProgressDelegate,
+    TorrentModel,
+    category,
+    key,
 )
+from .updates import UpdateChecker
 from .widgets import DiskMeter, SpeedHistory, plain_text
 
 S = lt.torrent_status.states
@@ -144,7 +182,8 @@ class MainWindow(QMainWindow):
         self.act_remove = QAction(tr("Remove"), self, shortcut=QKeySequence.Delete, triggered=self.remove_selected)
         self.act_settings = QAction(tr("Settings"), self, shortcut="Ctrl+,", triggered=self.open_settings)
         self.act_quit = QAction(tr("Quit Avilys"), self, shortcut=QKeySequence.Quit, triggered=self.quit)
-        self.act_about = QAction(tr("About Avilys"), self, shortcut=QKeySequence.HelpContents, triggered=self.show_about)
+        self.act_about = QAction(tr("About Avilys"), self, shortcut=QKeySequence.HelpContents,
+                                 triggered=self.show_about)
         self.addAction(self.act_quit)
         self.addAction(self.act_about)
         tb.addAction(self.act_add)
@@ -240,7 +279,7 @@ class MainWindow(QMainWindow):
         header.setHighlightSections(False)
         header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, width in zip(range(1, 9), (84, 180, 150, 96, 88, 92, 64, 88)):
+        for col, width in zip(range(1, 9), (84, 180, 150, 96, 88, 92, 64, 88), strict=True):
             header.resizeSection(col, width)
         self.table.doubleClicked.connect(self._toggle_row)
 
@@ -640,7 +679,7 @@ class MainWindow(QMainWindow):
         sub = menu.addMenu(tr("Label"))
         current = {self.engine.labels.get(key_of(h), "") for h in handles}
         for text, value in [(tr("No label"), "")] + [(n, n) for n in sorted(self.cfg.labels, key=str.casefold)]:
-            act = sub.addAction(text, lambda v=value: self.label_selected(handles, v))
+            act = sub.addAction(text, functools.partial(self.label_selected, handles, value))
             act.setCheckable(True)
             act.setChecked(current == {value})
         sub.addSeparator()
@@ -1067,7 +1106,7 @@ def app_icon() -> QIcon:
 def make_app(argv=None, theme_choice: str = "system", language: str = "en") -> QApplication:
     """language: "system", or a code from i18n.LANGUAGES. It is fixed for the
     life of the window, so a change in Settings applies at the next start."""
-    app = QApplication.instance() or QApplication(argv or sys.argv)
+    app = cast(QApplication, QApplication.instance() or QApplication(argv or sys.argv))
     install_language(app, language)
     app.setApplicationName("Avilys")
     app.setApplicationVersion(__version__)

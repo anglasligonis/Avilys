@@ -30,3 +30,35 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["packaging/build"]
+
+[tool.ruff.lint]
+# pyflakes, pycodestyle, import order, likely bugs (bugbear), newer syntax
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# Style sheets and translations: long strings read better unbroken
+"src/avilys/gui/theme.py" = ["E501"]
+"src/avilys/translations/*.py" = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["avilys"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["src/avilys"]
+ignore_missing_imports = true
+check_untyped_defs = true
+# [x.pause() for x in handles] in a lambda is how the window does "for each"
+disable_error_code = ["func-returns-value"]
+
+[[tool.mypy.overrides]]
+# PySide6's stubs know neither the short enum names (Qt.UserRole, not only
+# Qt.ItemDataRole.UserRole) nor property keywords (QLabel(objectName=...)),
+# both of which PySide6 accepts and this code uses; and instance() may be None.
+module = ["avilys.gui.*"]
+disable_error_code = ["attr-defined", "call-arg", "call-overload", "union-attr"]

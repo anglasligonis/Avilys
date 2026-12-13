@@ -8,10 +8,10 @@ import time
 from pathlib import Path
 
 import pytest
+from test_engine import engine, make_torrent, wait_for
 
 from avilys import config, geoip
 from avilys.engine import Config, Engine, build_settings, in_window, read_blocklist
-from test_engine import engine, make_torrent, wait_for
 
 mmdb_writer = pytest.importorskip("mmdb_writer")
 netaddr = pytest.importorskip("netaddr")

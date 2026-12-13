@@ -16,11 +16,11 @@ pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
 
 import libtorrent as lt  # noqa: E402
 from PySide6.QtCore import Qt  # noqa: E402
+from test_engine import engine, make_torrent  # noqa: E402
 
 from avilys.engine import Config, key_of  # noqa: E402
 from avilys.gui.app import MainWindow, make_app  # noqa: E402
 from avilys.gui.models import COUNT_ROLE, category  # noqa: E402
-from test_engine import engine, make_torrent  # noqa: E402
 
 
 def spin(app, cond, others=(), timeout=30.0):
@@ -335,8 +335,9 @@ def throttled_seeder(tmp_path, tfile, rate=2 * 1024 * 1024):
 
 
 def test_peers_flags_pieces_and_speed_graph(tmp_path):
-    from avilys.geoip import GeoIP
     from test_extras import make_country_db
+
+    from avilys.geoip import GeoIP
 
     app = make_app([])
     seed_dir = tmp_path / "seeder" / "data"
@@ -410,7 +411,8 @@ def test_settings_tabs_round_trip(tmp_path):
     from avilys.gui.dialogs import SettingsDialog
 
     make_app([])
-    cfg = gui_config(tmp_path, listen="0.0.0.0:6881,[::]:6881", seed_ratio=1.5, active_downloads=-1, alt_schedule=True, alt_from="22:00",
+    cfg = gui_config(tmp_path, listen="0.0.0.0:6881,[::]:6881", seed_ratio=1.5, active_downloads=-1,
+                     alt_schedule=True, alt_from="22:00",
                      alt_to="06:30", watch_dir=tmp_path / "watch", blocklist=tmp_path / "list.p2p",
                      incomplete_dir=tmp_path / "unfinished")
     dlg = SettingsDialog(cfg)
@@ -739,11 +741,11 @@ def test_torrent_errors_are_shown_and_can_be_retried(tmp_path):
 
 
 def test_new_version_pop_up(tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QMessageBox
+
+    from test_update import fake_github, release
 
     from avilys import __version__
     from avilys.gui import app as app_mod
-    from test_update import fake_github, release
 
     app = make_app([])
     win = MainWindow(gui_config(tmp_path))
@@ -913,10 +915,10 @@ def test_window_reports_torrents_it_could_not_restore(tmp_path):
 
 
 def test_labels_in_the_sidebar_menu_and_add_dialog(tmp_path, monkeypatch):
+    from avilys.engine import parse_source
     from avilys.gui import app as app_mod
     from avilys.gui.add_dialog import AddTorrentDialog
     from avilys.gui.app import LABEL_FILTER_ROLE
-    from avilys.engine import parse_source
 
     app = make_app([])
     win = MainWindow(gui_config(tmp_path))

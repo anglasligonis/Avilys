@@ -15,9 +15,11 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Set
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
+from typing import Any
 
 import libtorrent as lt
 
@@ -191,12 +193,15 @@ _WIN_MISSING = {2, 3}         # ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
 def describe_error(value: int, category: str, message: str, windows: bool | None = None) -> str:
     """A plain sentence for a torrent's error; libtorrent's own text otherwise."""
     windows = sys.platform == "win32" if windows is None else windows
+    full: Set[int]
+    denied: Set[int]
+    missing: Set[int]
     if category == "system" and windows:
         full, denied, missing = _WIN_DISK_FULL, _WIN_NO_PERMISSION, _WIN_MISSING
     elif category in ("system", "generic"):
         full, denied, missing = _DISK_FULL, _NO_PERMISSION, _MISSING
     else:
-        full = denied = missing = frozenset()
+        full = denied = missing = frozenset[int]()
     if value in full:
         return tr("The disk is full")
     if value in denied:
@@ -542,7 +547,7 @@ class Engine:
                 )
             except Exception:
                 pass
-        params.settings = build_settings(cfg)
+        params.settings = build_settings(cfg)  # type: ignore[assignment]  # a dict works
         self.ses = lt.session(params)
 
         self.handles: dict[str, lt.torrent_handle] = {}
@@ -556,7 +561,7 @@ class Engine:
         self.slow = self._want_slow()
         self.blocked_ranges = 0
         if self.slow:
-            self.ses.apply_settings(build_settings(cfg, True))
+            self.ses.apply_settings(build_settings(cfg, True))  # type: ignore[arg-type]
         self.load_blocklist()
         self.port_mapped = False
         self._pending_saves = 0
@@ -586,7 +591,7 @@ class Engine:
         self.slow = self._want_slow()
         if reload_filter:
             self.load_blocklist()
-        self.ses.apply_settings(build_settings(cfg, self.slow))
+        self.ses.apply_settings(build_settings(cfg, self.slow))  # type: ignore[arg-type]
 
     # -- slow mode (alternative speed limits) ---------------------------------
     def _want_slow(self) -> bool:
@@ -598,7 +603,7 @@ class Engine:
         want = self._want_slow()
         if want != self.slow:
             self.slow = want
-            self.ses.apply_settings(build_settings(self.cfg, want))
+            self.ses.apply_settings(build_settings(self.cfg, want))  # type: ignore[arg-type]
             self.log(tr("slow mode on") if want else tr("slow mode off"))
         return self.slow
 
@@ -636,7 +641,8 @@ class Engine:
         self.save_resume(h)
 
     def remove_tracker(self, h: lt.torrent_handle, url: str) -> None:
-        h.replace_trackers([{"url": t["url"], "tier": t["tier"]} for t in h.trackers() if t["url"] != url])
+        h.replace_trackers([{"url": t["url"], "tier": t["tier"]}  # type: ignore[misc]  # dicts work
+                            for t in h.trackers() if t["url"] != url])
         self.save_resume(h)
 
     # -- adding ---------------------------------------------------------
@@ -947,7 +953,8 @@ class Engine:
             self.handles[key] = self.handles.pop(old)
             self._status.pop(old, None)
             self._old_resume_names[key] = self._old_resume_names.pop(old, old)
-            for index in (self._file_choices, self._destinations, self.labels):
+            indexes: list[dict[str, Any]] = [self._file_choices, self._destinations, self.labels]
+            for index in indexes:
                 if old in index:
                     index[key] = index.pop(old)
         return key
@@ -1112,8 +1119,9 @@ class Engine:
         """The name of the file the problem is with, or "" if not known."""
         key = str(st.info_hashes.get_best())
         h = self.handles.get(key)
-        if st.errc.value() and st.error_file >= 0 and h is not None and st.has_metadata:
-            fs = h.torrent_file().files()
+        ti = h.torrent_file() if h is not None and st.has_metadata else None
+        if st.errc.value() and st.error_file >= 0 and ti is not None:
+            fs = ti.files()
             if st.error_file < fs.num_files():
                 return Path(fs.file_path(st.error_file)).name
         return self._error_files.get(key, "") if has_error(st) else ""

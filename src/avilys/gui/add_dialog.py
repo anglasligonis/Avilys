@@ -8,8 +8,19 @@ from pathlib import Path
 import libtorrent as lt
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
 )
 
 from .. import display
@@ -87,8 +98,8 @@ class AddTorrentDialog(QDialog):
         self.label_box = QComboBox()
         self.label_box.setAccessibleName(tr("Label"))
         self.label_box.addItem(tr("No label"), "")
-        for name in sorted(self._labels, key=str.casefold):
-            self.label_box.addItem(name, name)
+        for label_name in sorted(self._labels, key=str.casefold):
+            self.label_box.addItem(label_name, label_name)
         self.label_box.setCurrentIndex(max(self.label_box.findData(label), 0))
         self._label_was = self.label()
         self.label_box.currentIndexChanged.connect(self._label_changed)
@@ -155,9 +166,11 @@ class AddTorrentDialog(QDialog):
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         header.setStretchLastSection(False)
-        fs = self.ti.files()
-        for i in sorted(self.files, key=lambda i: display_path(self.ti, i).lower()):
-            item = QTreeWidgetItem([display_path(self.ti, i), display.size(fs.file_size(i))])
+        ti = self.ti
+        assert ti is not None  # only torrents with a file list get one
+        fs = ti.files()
+        for i in sorted(self.files, key=lambda i: display_path(ti, i).lower()):
+            item = QTreeWidgetItem([display_path(ti, i), display.size(fs.file_size(i))])
             item.setIcon(0, icons.icon(icons.file_kind(fs.file_path(i), 1), theme.current["muted"]))
             item.setData(0, Qt.UserRole, i)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)

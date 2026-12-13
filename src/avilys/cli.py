@@ -46,7 +46,8 @@ def proxy(value: str) -> dict:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="avilys", description="Avilys: a small BitTorrent client on libtorrent.")
     p.add_argument("--version", action="version", version=f"avilys {__version__} (libtorrent {lt.__version__})")
-    p.add_argument("--state-dir", type=Path, default=default_state_dir(), help="where resume data lives (default: %(default)s)")
+    p.add_argument("--state-dir", type=Path, default=default_state_dir(),
+                   help="where resume data lives (default: %(default)s)")
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("start", help="add torrents/magnets (optional) and run until Ctrl+C")
@@ -58,8 +59,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-utp", action="store_true")
     s.add_argument("--no-lsd", action="store_true", help="disable local peer discovery")
     s.add_argument("--no-port-mapping", action="store_true", help="disable UPnP / NAT-PMP")
-    s.add_argument("--allow-local-network", action="store_true", help="allow trackers, peers and web seeds on local addresses")
-    s.add_argument("--reuse-existing", action="store_true", help="use the selected folder directly; existing files may be overwritten")
+    s.add_argument("--allow-local-network", action="store_true",
+                   help="allow trackers, peers and web seeds on local addresses")
+    s.add_argument("--reuse-existing", action="store_true",
+                   help="use the selected folder directly; existing files may be overwritten")
     s.add_argument("--proxy", type=proxy, metavar="URL",
                    help="socks5://[user:password@]host:port, http://… or none "
                         "(default: the desktop app's proxy setting)")
@@ -68,8 +71,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "%%I info-hash, %%L label (default: the desktop app's setting)")
     s.add_argument("--max-down", type=kib, default=0, metavar="KIB/S")
     s.add_argument("--max-up", type=kib, default=0, metavar="KIB/S")
-    s.add_argument("--seed-ratio", type=float, metavar="R", help="stop seeding a torrent once its ratio reaches R (0 = never seed)")
-    s.add_argument("--exit-when-done", action="store_true", help="quit once everything is downloaded (and has hit --seed-ratio, if set)")
+    s.add_argument("--seed-ratio", type=float, metavar="R",
+                   help="stop seeding a torrent once its ratio reaches R (0 = never seed)")
+    s.add_argument("--exit-when-done", action="store_true",
+                   help="quit once everything is downloaded (and has hit --seed-ratio, if set)")
     s.add_argument("--interval", type=float, default=1.0, help="screen refresh, seconds")
 
     sub.add_parser("gui", help="open the desktop window (needs: pip install 'avilys[gui]')")

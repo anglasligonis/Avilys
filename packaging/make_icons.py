@@ -30,7 +30,7 @@ def write_ico(path: Path) -> None:
     header = struct.pack("<HHH", 0, 1, len(images))
     offset = 6 + 16 * len(images)
     entries = b""
-    for size, img in zip(ICO_SIZES, images):
+    for size, img in zip(ICO_SIZES, images, strict=True):
         dim = 0 if size >= 256 else size  # 0 means 256
         entries += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(img), offset)
         offset += len(img)

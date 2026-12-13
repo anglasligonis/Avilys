@@ -13,7 +13,8 @@ FILE = "settings.json"
 SAVED = ("save_path", "listen", "dht", "utp", "lsd", "port_mapping", "encryption",
          "download_limit", "upload_limit", "seed_ratio", "seed_hours", "active_downloads",
          "active_seeds", "watch_dir", "alt_download_limit", "alt_upload_limit", "alt_enabled",
-         "alt_schedule", "alt_from", "alt_to", "interface", "allow_local_network", "blocklist", "incomplete_dir", "anonymous",
+         "alt_schedule", "alt_from", "alt_to", "interface", "allow_local_network", "blocklist", "incomplete_dir",
+         "anonymous",
          "theme", "language", "close_to_tray", "confirm_add", "peer_countries", "prevent_sleep",
          "check_updates", "skipped_version", "proxy_type", "proxy_host", "proxy_port", "proxy_user",
          "proxy_password", "proxy_peers", "labels", "on_finish")

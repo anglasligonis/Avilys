@@ -6,19 +6,35 @@ import dataclasses
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QTime, QUrl, Qt
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt, QTime, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox, QTabWidget,
-    QTimeEdit, QVBoxLayout, QWidget,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QTabWidget,
+    QTimeEdit,
+    QVBoxLayout,
+    QWidget,
 )
 
 from ..config import listen_on, port_of
-from . import associations, autostart
 from ..engine import Config
 from ..i18n import LANGUAGES, N_, tr, trn
 from ..net import AdapterNotConnected
+from . import associations, autostart
 
 THEME_LABELS = [("system", N_("Same as system")), ("light", N_("Light")), ("dark", N_("Dark"))]
 
@@ -79,7 +95,8 @@ def adapter_address(interface: str | None) -> str | None:
             if wanted in texts:
                 return wanted
             continue
-        v4 = [t for ip, t in zip(ips, texts) if ip.protocol() == QAbstractSocket.NetworkLayerProtocol.IPv4Protocol]
+        ipv4 = QAbstractSocket.NetworkLayerProtocol.IPv4Protocol
+        v4 = [t for ip, t in zip(ips, texts, strict=True) if ip.protocol() == ipv4]
         if v4 or texts:
             return (v4 or texts)[0]
     raise AdapterNotConnected(tr("network adapter {name} isn't connected", name=interface))
