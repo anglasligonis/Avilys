@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,8 +8,27 @@ version = "1.4.1"
 description = "A small BitTorrent client built on libtorrent: torrents, magnets, DHT, uTP, encryption, seeding."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["bittorrent", "torrent", "magnet", "libtorrent", "p2p"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Environment :: X11 Applications :: Qt",
+    "Intended Audience :: End Users/Desktop",
+    "Natural Language :: English",
+    "Natural Language :: Lithuanian",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Communications :: File Sharing",
+]
 dependencies = ["libtorrent>=2.0.15,<2.1"]
+
+[project.urls]
+Homepage = "https://github.com/anglasligonis/Avilys"
+Issues = "https://github.com/anglasligonis/Avilys/issues"
+Releases = "https://github.com/anglasligonis/Avilys/releases"
 
 [project.optional-dependencies]
 gui = ["PySide6-Essentials>=6.6", "maxminddb>=2.6"]
@@ -19,7 +38,7 @@ dev = ["pytest>=8", "pytest-cov>=5", "PySide6-Essentials>=6.6", "maxminddb>=2.6"
 avilys = "avilys.cli:main"
 
 [project.gui-scripts]
-avilys-gui = "avilys.gui.app:main"
+avilys-gui = "avilys.cli:gui_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -11,3 +11,8 @@ dist/
 packaging/build/
 dist/
 *.AppImage
+
+# coverage output
+.coverage
+.coverage.*
+coverage.xml

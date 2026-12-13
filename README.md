@@ -35,6 +35,16 @@ Both files are built by GitHub Actions on every push. Download them from the
 run's **Artifacts**; they're kept for 7 days. Pushing a `v*` tag attaches them
 to a GitHub Release, which keeps them for good.
 
+**Terminal version with pipx** (needs Python 3.10 or newer; no Qt):
+
+```bash
+pipx install git+https://github.com/anglasligonis/Avilys   # or a release's .whl file
+pipx inject avilys PySide6-Essentials maxminddb             # optional: the desktop window too
+```
+
+Each push also builds the wheel and source package (the **python-package**
+artifact), and a `v*` tag attaches them to the GitHub Release.
+
 **From source** (needs Python 3.10 or newer):
 
 ```bash
@@ -74,6 +84,12 @@ avilys-gui                    # or: avilys gui
   Enable this only when you trust the torrent and intend to let it write there.
 - **Watch folder:** `.torrent` files that land in a chosen folder are added
   automatically.
+- **Labels:** right-click a torrent → **Label** to give it one, or make a new
+  label there. A label can have its own save folder: new torrents with it go
+  there, and labelling a torrent moves its files there. Once there is a label,
+  the sidebar lists them with counts; right-click one to change its folder or
+  delete it (its torrents keep their files). The add dialog offers the labels,
+  starting with the one picked in the sidebar.
 
 **Watching them**
 - A status sidebar with live counts, a search box, and a sortable table with
@@ -108,7 +124,7 @@ avilys-gui                    # or: avilys gui
   it off, or check right away, in Settings → General → Updates.
 
 **Right-click a torrent:** Try again (after an error), Open folder, Move to…,
-Copy magnet link, Download in order (for previewing videos), Speed limits…,
+Copy magnet link, Download in order (for previewing videos), Label, Speed limits…,
 Check files again, Announce now, Pause/Resume, Remove.
 
 **About** (F1, the tray menu, or the button in Settings): version, credits, and
@@ -124,9 +140,20 @@ the poem *Seven Seas* by KS.
   - **Keep the computer awake while downloading** (on by default). Sleep is
     allowed again as soon as nothing is downloading; seeding alone doesn't
     keep it awake.
+  - **When finished, run** a command, for example `notify-send "Done: %N"`.
+    `%N` is the name, `%F` the downloaded file or folder, `%D` the folder it
+    is in, `%I` the info-hash and `%L` the label. Each placeholder stays one
+    argument and no shell is involved, so a torrent's name can't run
+    commands; for pipes or redirection, run a script. It runs once the files
+    are in their final folder, and only for downloads that finished in this
+    run.
 - **Connection:** port, encryption, DHT/µTP/LSD/UPnP, and **binding to one
   network adapter**. Pick your VPN and transfers stop if it drops, instead of
-  leaking out over your normal connection.
+  leaking out over your normal connection. Also a **proxy**: SOCKS5 or HTTP,
+  with an optional user name and password, for trackers and (by default)
+  peers. Tracker names are looked up through the proxy. An HTTP proxy only
+  carries TCP, so DHT, µTP and UDP trackers don't use it. The password is
+  saved unencrypted in `settings.json`.
 - **Speed:** limits, plus **slow mode**: lower limits you can switch on from
   the status bar or on a daily schedule.
 - **Queue & seeding:** how many torrents download and seed at once, and stop
@@ -165,12 +192,20 @@ avilys list               # saved torrents, without starting anything
 avilys remove 656c2093    # forget a torrent (its files are kept)
 ```
 
+# through a SOCKS5 proxy, and announce each finished download
+avilys start --proxy socks5://user:pass@127.0.0.1:1080 --on-finish 'notify-send "%N"'
+
 Ctrl+C (or SIGTERM) shuts down cleanly: resume data for every torrent and the
 DHT routing table are written to `~/.local/share/avilys/` (this follows
 `$XDG_DATA_HOME`, and `--state-dir` overrides it).
 
-Terminal mode uses the network adapter, IP blocklist and local-network
-preference saved in that state folder. Use `--allow-local-network` to permit
+Resume files are written so that a crash or power cut never leaves half of
+one, and the previous copy is kept as `<info-hash>.resume.bak`. If a resume
+file is damaged, Avilys uses its backup; if both are, it renames them
+`*.corrupt`, says which torrents couldn't be restored, and starts anyway.
+
+Terminal mode uses the network adapter, IP blocklist, local-network
+preference, proxy, labels and on-finish command saved in that state folder. Use `--allow-local-network` to permit
 local addresses for a run, or `--reuse-existing` to add torrents directly to
 the selected folder when you intend to let them write to existing files.
 Open the desktop app to confirm a pending magnet file selection. This includes
@@ -197,11 +232,13 @@ Run `avilys start --help` to see every option, including `--port`,
 | `tests/test_gui.py` | drives the real window offscreen: downloads, filters, the add dialog, file picker, flags, graph, settings |
 | `tests/test_extras.py` | country lookups, blocklists, slow mode and its schedule, interface binding, trackers |
 | `tests/test_i18n.py` | every string has a Lithuanian translation, and none reaches the window untranslated |
+| `tests/test_fuzz.py` | damaged .torrent, magnet, resume, blocklist and settings input is refused cleanly |
 
 ## Tests
 
 ```bash
-pytest
+pytest                       # or: pytest --cov   (coverage; CI fails below 78%)
+ruff check . && mypy         # what the CI lint job runs
 ```
 
 The tests need no internet and no display (the GUI test runs Qt offscreen).
@@ -213,6 +250,9 @@ Two sessions transfer a file over loopback, and the tests check:
   resume, live settings, and remove (files kept)
 - resume data surviving a restart
 - a magnet link being saved before its metadata arrives
+- downloads through a SOCKS5 proxy (a small one runs in the test)
+- damaged input of every kind, with seeded random cases
+  (`AVILYS_FUZZ_CASES=2000 pytest tests/test_fuzz.py` for a longer run)
 
 ### Translating
 

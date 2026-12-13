@@ -85,6 +85,21 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+GUI_MISSING = ("avilys: the desktop window needs PySide6 ({error}). Install it with\n"
+               "  pip install 'avilys[gui]'   or, if Avilys came from pipx,\n"
+               "  pipx inject avilys PySide6-Essentials maxminddb")
+
+
+def gui_main() -> int:
+    """The avilys-gui command: the window, or a clear message without Qt."""
+    try:
+        from .gui.app import main as window
+    except ImportError as e:
+        print(GUI_MISSING.format(error=e), file=sys.stderr)
+        return 2
+    return window()
+
+
 def cmd_list(state_dir: Path) -> int:
     saved = saved_torrents(state_dir)
     if not saved:
@@ -204,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             from .gui.app import run
         except ImportError as e:
-            print(f"avilys: the GUI needs PySide6: pip install 'avilys[gui]' ({e})", file=sys.stderr)
+            print(GUI_MISSING.format(error=e), file=sys.stderr)
             return 2
         return run(args.state_dir)
     return cmd_start(args)

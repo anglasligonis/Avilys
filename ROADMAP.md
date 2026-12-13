@@ -159,7 +159,7 @@ The goal is a usable, good-looking client that isn't overengineered.
 
 - RSS feeds with simple download rules
 - Creating torrents, including v2 and hybrid torrents
-- Categories/labels, each with its own save folder
+- [x] Labels, each with its own save folder
 - [x] An "About" window
 
 The update check and the smaller download are listed under Phase 1b.
@@ -199,21 +199,30 @@ These are mostly libtorrent switches plus some UI work.
 - [x] Binding to a VPN interface
 - [x] Moving downloads to another folder
 - [x] Notifications when a torrent finishes
-- [ ] Proxy support (SOCKS5 or HTTP)
-- [ ] An "on finish" hook script
+- [x] Proxy support (SOCKS5 or HTTP)
+- [x] An "on finish" command
 
-Creating torrents, labels and RSS are listed under "1.x candidates".
+Creating torrents and RSS are listed under "1.x candidates".
 
 ## Phase 4: Hardening
 
 - [x] Run the full `pytest` suite on Windows too
-- Use `post_torrent_updates()` / `state_update_alert` instead of polling
+- [x] Use `post_torrent_updates()` / `state_update_alert` instead of polling
   `status()` for each torrent, so status updates scale to hundreds of torrents
-- Fuzz and test corrupt resume files and `.torrent` files
+- [x] Fuzz and test corrupt resume files and `.torrent` files (and blocklists,
+  magnet links and settings)
+- [x] Resume files flushed to disk before replacing the old one, with a backup
+  and a clear report when both are damaged
+- [x] ruff and mypy in CI; coverage measured, with a floor
 - Decide whether to move to libtorrent 2.1, and which API changes that needs
-- Packaging: `pipx install avilys` for the terminal version
+- [x] Packaging: `pipx install` for the terminal version (wheel and sdist built
+  and tested in CI). Publishing to PyPI is ready but off: see question 2 below
 
 ## Open questions for you
 
 1. **Windows code signing:** buy a certificate, use Azure Trusted Signing, or
    ship unsigned for now (users click "More info → Run anyway" once).
+2. **PyPI:** the name `avilys` is free. To publish on each `v*` tag, add this
+   repository as a trusted publisher on pypi.org (workflow `build.yml`,
+   environment `pypi`), then set the repository variable `PUBLISH_TO_PYPI` to
+   `true`. After that, `pipx install avilys` works.
