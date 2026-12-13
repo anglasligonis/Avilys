@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from collections import deque
 from collections.abc import Set
 from dataclasses import dataclass, field
@@ -328,7 +329,10 @@ def read_blocklist(path: Path) -> list[tuple[str, str]]:
     Gzipped files work too. Unparseable lines are skipped."""
     raw = path.read_bytes()
     if raw[:2] == b"\x1f\x8b":
-        raw = gzip.decompress(raw)
+        try:
+            raw = gzip.decompress(raw)
+        except (EOFError, zlib.error) as e:  # cut short or damaged: say so, like a file that can't be read
+            raise OSError(f"{path.name}: {e}") from None
     ranges = []
     for line in raw.decode("utf-8", errors="replace").splitlines():
         line = line.strip()
@@ -346,8 +350,11 @@ def read_blocklist(path: Path) -> list[tuple[str, str]]:
                 net = ipaddress.ip_network(line.strip(), strict=False)
                 ranges.append((str(net[0]), str(net[-1])))
             elif "-" in line:
-                a, b = line.split("-", 1)
-                ranges.append((_ip(a), _ip(b)))
+                first, last = sorted((ipaddress.ip_address(_ip(x)) for x in line.split("-", 1)),
+                                     key=lambda ip: (ip.version, ip))  # backwards ranges work too
+                if first.version != last.version:
+                    continue  # one end IPv4, the other IPv6: libtorrent refuses it
+                ranges.append((str(first), str(last)))
             else:
                 ip = _ip(line)
                 ranges.append((ip, ip))
@@ -875,8 +882,10 @@ class Engine:
                 self._run_on_finish(a.handle)  # where the files are, then
         elif isinstance(a, lt.torrent_removed_alert):
             key = str(a.info_hashes.get_best())
-            self.handles.pop(key, None)
-            self._status.pop(key, None)
+            known = self.handles.get(key)
+            if known is not None and not known.is_valid():  # not the same torrent added again since
+                self.handles.pop(key, None)
+                self._status.pop(key, None)
             self._clean_up_folders(key, deleted=False)
         elif isinstance(a, (lt.torrent_deleted_alert, lt.torrent_delete_failed_alert)):
             self._clean_up_folders(str(a.info_hashes.get_best()), deleted=True)
