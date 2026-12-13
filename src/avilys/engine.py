@@ -90,6 +90,13 @@ class Config:
     allow_local_network: bool = False  # allow non-public tracker, web seed and peer addresses
     blocklist: Path | None = None  # IP blocklist file (P2P, DAT or CIDR lines; may be .gz)
     anonymous: bool = False  # don't tell peers and trackers which client and version this is
+    # Proxy: "none", "socks5" or "http". Trackers always go through it; peers if proxy_peers.
+    proxy_type: str = "none"
+    proxy_host: str = ""
+    proxy_port: int = 1080
+    proxy_user: str = ""  # empty: no sign-in
+    proxy_password: str = ""
+    proxy_peers: bool = True
     # Desktop-window preferences (the engine ignores these)
     theme: str = "system"  # "system", "light" or "dark"
     language: str = "system"  # "system", or a code from i18n.LANGUAGES ("en", "lt")
@@ -230,6 +237,30 @@ def in_window(start: str, end: str, now: time.struct_time | None = None) -> bool
     return lo <= t < hi if lo <= hi else (t >= lo or t < hi)
 
 
+PROXIES = ("none", "socks5", "http")
+
+
+def proxy_settings(cfg: Config) -> dict:
+    """libtorrent's proxy settings. Names are looked up through the proxy, so
+    the local DNS server doesn't see which trackers are used."""
+    kind = cfg.proxy_type if cfg.proxy_type in PROXIES and cfg.proxy_host.strip() else "none"
+    sign_in = bool(cfg.proxy_user)
+    ptype = {"none": lt.proxy_type_t.none,
+             "socks5": lt.proxy_type_t.socks5_pw if sign_in else lt.proxy_type_t.socks5,
+             "http": lt.proxy_type_t.http_pw if sign_in else lt.proxy_type_t.http}[kind]
+    on = kind != "none"
+    return {
+        "proxy_type": int(ptype),
+        "proxy_hostname": cfg.proxy_host.strip() if on else "",
+        "proxy_port": cfg.proxy_port if on else 0,
+        "proxy_username": cfg.proxy_user if on and sign_in else "",
+        "proxy_password": cfg.proxy_password if on and sign_in else "",
+        "proxy_hostnames": True,
+        "proxy_peer_connections": cfg.proxy_peers,
+        "proxy_tracker_connections": True,
+    }
+
+
 def build_settings(cfg: Config, slow: bool = False) -> dict:
     policy, level = ENCRYPTION[cfg.encryption]
     if cfg.interface:  # only this adapter: if it goes down (VPN off), nothing leaks out another way
@@ -265,6 +296,7 @@ def build_settings(cfg: Config, slow: bool = False) -> dict:
         # The overall cap must not be lower than the two limits together.
         "active_limit": -1 if -1 in (cfg.active_downloads, cfg.active_seeds)
         else max(15, cfg.active_downloads + cfg.active_seeds),
+        **proxy_settings(cfg),
     }
 
 

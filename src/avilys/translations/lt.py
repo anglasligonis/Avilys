@@ -347,6 +347,21 @@ STRINGS = {
         "Jūsų IP adresą siuntėjai mato ir toliau: norėdami jį paslėpti, naudokite VPN. "
         "Kai kurie privatūs sekliai nepriima programų, kurių negali atpažinti.",
     "Privacy": "Privatumas",
+    "Proxy": "Tarpinis serveris",
+    "Sign-in": "Prisijungimas",
+    "None": "Nėra",
+    "SOCKS5": "SOCKS5",
+    "HTTP": "HTTP",
+    "address": "adresas",
+    "user name (optional)": "naudotojo vardas (neprivaloma)",
+    "password": "slaptažodis",
+    "Connect to peers through the proxy too": "Ir prie siuntėjų jungtis per tarpinį serverį",
+    "Trackers always go through the proxy. An HTTP proxy carries only TCP, so DHT, "
+    "µTP and UDP trackers don't use it. The password is saved unencrypted "
+    "in Avilys's settings file.":
+        "Sekliai visada pasiekiami per tarpinį serverį. HTTP tarpinis serveris perduoda tik TCP, "
+        "todėl DHT, µTP ir UDP sekliai jo nenaudoja. Slaptažodis saugomas nešifruotas "
+        "Avilio nustatymų faile.",
     "Remove “{name}” from the list?": "Pašalinti „{name}“ iš sąrašo?",
     "Remove {n} torrents from the list?": [
         "Pašalinti {n} torentą iš sąrašo?",

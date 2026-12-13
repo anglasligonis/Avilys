@@ -6,7 +6,7 @@ import dataclasses
 import json
 from pathlib import Path
 
-from .engine import ENCRYPTION, Config, listen_port, parse_time, write_atomically
+from .engine import ENCRYPTION, PROXIES, Config, listen_port, parse_time, write_atomically
 from .i18n import LANGUAGES
 
 FILE = "settings.json"
@@ -15,7 +15,8 @@ SAVED = ("save_path", "listen", "dht", "utp", "lsd", "port_mapping", "encryption
          "active_seeds", "watch_dir", "alt_download_limit", "alt_upload_limit", "alt_enabled",
          "alt_schedule", "alt_from", "alt_to", "interface", "allow_local_network", "blocklist", "incomplete_dir", "anonymous",
          "theme", "language", "close_to_tray", "confirm_add", "peer_countries", "prevent_sleep",
-         "check_updates", "skipped_version")
+         "check_updates", "skipped_version", "proxy_type", "proxy_host", "proxy_port", "proxy_user",
+         "proxy_password", "proxy_peers")
 PATHS = ("watch_dir", "blocklist", "incomplete_dir")  # optional paths
 THEMES = ("system", "light", "dark")
 TIMES = ("alt_from", "alt_to")  # "HH:MM"
@@ -66,6 +67,10 @@ def load(state_dir: Path) -> Config:
             changes[key] = Path(changes[key])
     if changes.get("encryption") not in ENCRYPTION:
         changes.pop("encryption", None)
+    if changes.get("proxy_type") not in PROXIES:
+        changes.pop("proxy_type", None)
+    if not 1 <= changes.get("proxy_port", 1080) <= 65535:
+        changes.pop("proxy_port", None)
     if changes.get("theme") not in THEMES:
         changes.pop("theme", None)
     if changes.get("language") not in ("system", *LANGUAGES):

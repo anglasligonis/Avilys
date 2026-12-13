@@ -426,7 +426,13 @@ def test_settings_tabs_round_trip(tmp_path):
     dlg.prevent_sleep.setChecked(True)
     assert not dlg.anonymous.isChecked()
     dlg.anonymous.setChecked(True)
+    assert not dlg.proxy_host.isEnabled()  # no proxy: its fields are greyed out
+    dlg.proxy_type.setCurrentIndex(dlg.proxy_type.findData("socks5"))
+    assert dlg.proxy_host.isEnabled()
+    dlg.proxy_host.setText(" 10.8.0.1 ")
+    dlg.proxy_port.setValue(9050)
     new = dlg.result_config()
+    assert (new.proxy_type, new.proxy_host, new.proxy_port) == ("socks5", "10.8.0.1", 9050)
     assert new.anonymous
     assert (new.seed_hours, new.watch_dir, new.active_seeds) == (12, None, -1)
     assert new.incomplete_dir is None and new.prevent_sleep

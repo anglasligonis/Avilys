@@ -26,6 +26,23 @@ def kib(value: str) -> int:
     return int(float(value) * 1024)
 
 
+def proxy(value: str) -> dict:
+    """'socks5://[user:password@]host:port', 'http://…' or 'none' -> Config fields."""
+    from urllib.parse import unquote, urlsplit
+
+    if value == "none":
+        return {"proxy_type": "none", "proxy_host": ""}
+    u = urlsplit(value)
+    try:
+        port = u.port
+    except ValueError:
+        port = None
+    if u.scheme not in ("socks5", "http") or not u.hostname or port is None:
+        raise argparse.ArgumentTypeError("expected socks5://host:port, http://host:port or none")
+    return {"proxy_type": u.scheme, "proxy_host": u.hostname, "proxy_port": port,
+            "proxy_user": unquote(u.username or ""), "proxy_password": unquote(u.password or "")}
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="avilys", description="Avilys: a small BitTorrent client on libtorrent.")
     p.add_argument("--version", action="version", version=f"avilys {__version__} (libtorrent {lt.__version__})")
@@ -43,6 +60,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-port-mapping", action="store_true", help="disable UPnP / NAT-PMP")
     s.add_argument("--allow-local-network", action="store_true", help="allow trackers, peers and web seeds on local addresses")
     s.add_argument("--reuse-existing", action="store_true", help="use the selected folder directly; existing files may be overwritten")
+    s.add_argument("--proxy", type=proxy, metavar="URL",
+                   help="socks5://[user:password@]host:port, http://… or none "
+                        "(default: the desktop app's proxy setting)")
     s.add_argument("--max-down", type=kib, default=0, metavar="KIB/S")
     s.add_argument("--max-up", type=kib, default=0, metavar="KIB/S")
     s.add_argument("--seed-ratio", type=float, metavar="R", help="stop seeding a torrent once its ratio reaches R (0 = never seed)")
@@ -94,6 +114,9 @@ def all_done(engine: Engine, seed_ratio: float | None) -> bool:
     return True
 
 
+PROXY_FIELDS = ("proxy_type", "proxy_host", "proxy_port", "proxy_user", "proxy_password", "proxy_peers")
+
+
 def _interrupt(*_):
     raise KeyboardInterrupt
 
@@ -107,6 +130,7 @@ def cmd_start(args) -> int:
         interface=saved.interface,
         allow_local_network=args.allow_local_network or saved.allow_local_network,
         blocklist=saved.blocklist,
+        **(args.proxy or {k: getattr(saved, k) for k in PROXY_FIELDS}),
         dht=not args.no_dht,
         utp=not args.no_utp,
         lsd=not args.no_lsd,

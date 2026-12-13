@@ -843,3 +843,155 @@ def test_cached_statuses_follow_changes(tmp_path):
     eng.remove(eng.handles[keys[1]])
     assert len(eng.statuses(cached=True)) == 2
     eng.shutdown()
+
+
+# -- proxy ----------------------------------------------------------------
+class Socks5Proxy:
+    """Just enough of a SOCKS5 server (RFC 1928/1929, CONNECT only) to see
+    what goes through it. Records each sign-in and destination."""
+
+    def __init__(self, user: str = "", password: str = ""):
+        import socket
+        import threading
+
+        self.user, self.password = user, password
+        self.signed_in: list[tuple[str, str]] = []
+        self.connects: list[tuple[str, int]] = []
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.port = self.server.getsockname()[1]
+        self._threading = threading
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def close(self):
+        self.server.close()
+
+    def _serve(self):
+        while True:
+            try:
+                client, _ = self.server.accept()
+            except OSError:
+                return
+            self._threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+
+    @staticmethod
+    def _read(sock, n):
+        data = b""
+        while len(data) < n:
+            chunk = sock.recv(n - len(data))
+            if not chunk:
+                raise OSError("closed")
+            data += chunk
+        return data
+
+    def _handle(self, client):
+        import socket
+        import struct
+
+        try:
+            _, n = self._read(client, 2)
+            methods = self._read(client, n)
+            if self.user:
+                if 2 not in methods:
+                    client.sendall(b"\x05\xff")
+                    return
+                client.sendall(b"\x05\x02")
+                _, ulen = self._read(client, 2)
+                user = self._read(client, ulen).decode()
+                (plen,) = self._read(client, 1)
+                password = self._read(client, plen).decode()
+                self.signed_in.append((user, password))
+                ok = (user, password) == (self.user, self.password)
+                client.sendall(b"\x01\x00" if ok else b"\x01\x01")
+                if not ok:
+                    return
+            else:
+                client.sendall(b"\x05\x00")
+            _, cmd, _, atyp = self._read(client, 4)
+            if atyp == 1:
+                host = socket.inet_ntoa(self._read(client, 4))
+            elif atyp == 3:
+                (n,) = self._read(client, 1)
+                host = self._read(client, n).decode()
+            else:
+                host = socket.inet_ntop(socket.AF_INET6, self._read(client, 16))
+            (port,) = struct.unpack("!H", self._read(client, 2))
+            if cmd != 1:
+                client.sendall(b"\x05\x07\x00\x01" + bytes(6))  # command not supported
+                return
+            self.connects.append((host, port))
+            upstream = socket.create_connection((host, port), timeout=10)
+            upstream.settimeout(None)
+            client.sendall(b"\x05\x00\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", 0))
+        except OSError:
+            client.close()
+            return
+
+        def pipe(a, b):
+            try:
+                while data := a.recv(65536):
+                    b.sendall(data)
+            except OSError:
+                pass
+            finally:
+                for s in (a, b):
+                    try:
+                        s.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+        self._threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
+        pipe(upstream, client)
+
+
+@pytest.mark.parametrize("user", ["", "alice"])
+def test_peers_connect_through_a_socks5_proxy(tmp_path, user):
+    proxy = Socks5Proxy(user, "s3cret")
+    seed_dir = tmp_path / "seeder" / "data"
+    seed_dir.mkdir(parents=True)
+    tfile = make_torrent(seed_dir, tmp_path / "t.torrent", size=256 * 1024)
+    seeder = engine(tmp_path, "seeder", utp=False)
+    leecher = engine(tmp_path, "leecher", utp=False, proxy_type="socks5", proxy_host="127.0.0.1",
+                     proxy_port=proxy.port, proxy_user=user, proxy_password="s3cret")
+    seeder.add(str(tfile), reuse_existing=True)
+    key = leecher.add(str(tfile))
+    wait_for(seeder, lambda: seeder.handles and key in leecher.handles
+             and seeder.statuses()[0].is_seeding, others=[leecher])
+    port = seeder.ses.listen_port()
+    leecher.handles[key].connect_peer(("127.0.0.1", port))
+    wait_for(leecher, lambda: leecher.statuses()[0].is_seeding, others=[seeder])
+    assert ("127.0.0.1", port) in proxy.connects
+    if user:
+        assert proxy.signed_in and set(proxy.signed_in) == {("alice", "s3cret")}
+    leecher.shutdown()
+    seeder.shutdown()
+    proxy.close()
+
+
+def test_proxy_settings_reach_libtorrent(tmp_path):
+    from avilys.engine import proxy_settings
+
+    base = Config(state_dir=tmp_path, save_path=tmp_path)
+    assert proxy_settings(base)["proxy_type"] == int(lt.proxy_type_t.none)
+    # Chosen but no address: no proxy (rather than one libtorrent can't reach)
+    assert proxy_settings(Config(state_dir=tmp_path, save_path=tmp_path, proxy_type="http"))["proxy_type"] == 0
+    s = proxy_settings(Config(state_dir=tmp_path, save_path=tmp_path, proxy_type="http", proxy_host=" proxy.lan ",
+                              proxy_port=3128, proxy_user="me", proxy_password="pw", proxy_peers=False))
+    assert s["proxy_type"] == int(lt.proxy_type_t.http_pw) and s["proxy_hostname"] == "proxy.lan"
+    assert (s["proxy_port"], s["proxy_username"], s["proxy_password"]) == (3128, "me", "pw")
+    assert not s["proxy_peer_connections"] and s["proxy_tracker_connections"] and s["proxy_hostnames"]
+    # A password without a user name isn't sent
+    s = proxy_settings(Config(state_dir=tmp_path, save_path=tmp_path, proxy_type="socks5",
+                              proxy_host="h", proxy_password="pw"))
+    assert s["proxy_type"] == int(lt.proxy_type_t.socks5) and s["proxy_password"] == ""
+
+
+def test_trackers_go_through_the_proxy_by_name(tmp_path):
+    """The tracker's name is sent to the proxy, not looked up here, and a
+    proxy on this computer works with local addresses blocked (the default)."""
+    proxy = Socks5Proxy()
+    eng = engine(tmp_path, "t", allow_local_network=False, proxy_type="socks5",
+                 proxy_host="127.0.0.1", proxy_port=proxy.port)
+    eng.add("magnet:?xt=urn:btih:" + "c" * 40 + "&tr=http%3A%2F%2Ftracker.example%3A6969%2Fannounce")
+    wait_for(eng, lambda: ("tracker.example", 6969) in proxy.connects, timeout=15)
+    eng.shutdown()
+    proxy.close()

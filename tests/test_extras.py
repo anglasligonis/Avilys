@@ -153,7 +153,8 @@ def test_bad_saved_settings_fall_back_to_defaults(tmp_path):
             "port_mapping": False, "upload_limit": 100 * 1024, "seed_hours": 12, "alt_schedule": True,
             "alt_to": "22:30"}
     bad = {"alt_from": "8", "download_limit": "500", "utp": "yes", "seed_ratio": "2",
-           "active_downloads": True, "watch_dir": ["x"], "interface": 3, "skipped_version": 2}
+           "active_downloads": True, "watch_dir": ["x"], "interface": 3, "skipped_version": 2,
+           "proxy_type": "socks4", "proxy_port": 70000, "proxy_host": None, "proxy_peers": 1}
     (state / "settings.json").write_text(json.dumps({**good, **bad}))
     cfg = config.load(state)
     for name in bad:
@@ -197,3 +198,19 @@ def test_add_and_remove_trackers(tmp_path):
     eng.remove_tracker(h, "udp://tracker.example.org:1337/announce")
     assert [t["url"] for t in h.trackers()] == ["https://tracker.example.net/announce"]
     eng.shutdown()
+
+
+def test_proxy_on_the_command_line():
+    import argparse
+
+    from avilys.cli import build_parser, proxy
+
+    assert proxy("socks5://al%40ice:p%3Ass@10.0.0.1:1080") == {
+        "proxy_type": "socks5", "proxy_host": "10.0.0.1", "proxy_port": 1080,
+        "proxy_user": "al@ice", "proxy_password": "p:ss"}
+    assert proxy("http://proxy.lan:3128")["proxy_user"] == ""
+    assert proxy("none") == {"proxy_type": "none", "proxy_host": ""}
+    for bad in ("socks4://h:1", "socks5://h", "h:1080", "socks5://h:99999"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            proxy(bad)
+    assert build_parser().parse_args(["start"]).proxy is None  # falls back to the saved setting
