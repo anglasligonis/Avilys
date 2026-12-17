@@ -166,6 +166,10 @@ LIST_FLAGS = int(lt.status_flags_t.query_distributed_copies) | 64 | 128
 # Our own key in a torrent's resume file: where its files go once it finishes
 # (set while they are still in the folder for unfinished downloads).
 DEST_KEY = b"avilys-destination"
+# A magnet still in its private folder: the folder it goes to once its files are known
+PLACE_KEY = b"avilys-place-in"
+# Avilys picked the name of the torrent's folder (so may delete it if left empty)
+OWN_KEY = b"avilys-own-folder"
 CHOOSE_KEY = b"avilys-choose-files"
 LABEL_KEY = b"avilys-label"
 
@@ -437,15 +441,52 @@ def already_added(atp: lt.add_torrent_params) -> str:
 RESERVED_FOLDER = re.compile(r"Avilys-[0-9a-f]{8}-[a-z0-9_]+")
 
 
-def remove_if_empty(folders) -> None:
-    """Delete the folders Avilys reserved for a torrent, if nothing is in them.
-    Anything else, including a folder the user picked, is left alone."""
-    for folder in folders:
-        if RESERVED_FOLDER.fullmatch(folder.name):
-            try:
-                folder.rmdir()  # fails unless it is empty
-            except OSError:
-                pass
+def remove_if_empty(folders, made=()) -> None:
+    """Delete the folders Avilys reserved for a torrent, if nothing is in them:
+    its private folders (by their name) and the folders in `made`, which Avilys
+    created for a torrent's files. Anything else, including a folder the user
+    picked, is left alone."""
+    private = [f for f in folders if RESERVED_FOLDER.fullmatch(f.name)]
+    for folder in private:  # libtorrent can leave empty folders behind in one it moved files out of
+        for inner, _, _ in sorted(os.walk(folder, topdown=False), key=lambda w: -len(w[0])):
+            if Path(inner) != folder:
+                try:
+                    Path(inner).rmdir()  # only if empty
+                except OSError:
+                    pass
+    for folder in [*private, *made]:
+        try:
+            folder.rmdir()  # fails unless it is empty
+        except OSError:
+            pass
+
+
+def content_layout(ti: lt.torrent_info) -> tuple[str, bool]:
+    """(the name of what a torrent puts in its save folder, whether that is a
+    folder). A single-file torrent's file, or a multi-file torrent's folder."""
+    fs = ti.files()
+    parts = Path(fs.file_path(0)).parts
+    folder = fs.num_files() > 1 or len(parts) > 1
+    return (parts[0] if folder else fs.file_path(0)), folder
+
+
+def numbered(name: str, n: int, folder: bool) -> str:
+    """'Album' -> 'Album (2)', 'movie.mkv' -> 'movie (2).mkv'."""
+    if n == 1:
+        return name
+    stem, dot, ext = name.rpartition(".")
+    if folder or not dot or not stem:  # no extension, or a name like ".hidden"
+        return f"{name} ({n})"
+    return f"{stem} ({n}).{ext}"
+
+
+def renamed_paths(ti: lt.torrent_info, new: str) -> dict[int, str]:
+    """File index -> path, for the torrent's content saved under the name `new`."""
+    fs = ti.files()
+    old, folder = content_layout(ti)
+    if not folder:
+        return {0: new}
+    return {i: new + fs.file_path(i)[len(old):] for i in range(fs.num_files())}
 
 
 def write_atomically(target: Path, data: bytes, backup: Path | None = None) -> None:
@@ -562,7 +603,8 @@ def run_detached(args: list[str], cwd: Path | None = None) -> subprocess.Popen:
 
 
 def new_download_folder(parent: Path, key: str) -> Path:
-    """Reserve a directory exclusively, including across Avilys processes."""
+    """Reserve a private directory exclusively, including across Avilys
+    processes. Used only for a magnet link until its file list arrives."""
     parent = parent.expanduser().resolve()
     parent.mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix=f"Avilys-{key[:8]}-", dir=parent))
@@ -605,10 +647,14 @@ class Engine:
         self._adding: set[str] = set()   # added, waiting for add_torrent_alert
         self._file_choices: dict[str, FileChoice] = {}
         self._held: set[str] = set()  # paused until their files are chosen (see _wait_for_file_choice)
+        self._unplaced: dict[str, Path] = {}  # magnets in a private folder -> the folder they go to
+        self._placing: set[str] = set()  # moving out of that private folder now
+        self._own: set[str] = set()  # torrents whose folder name Avilys picked
+        self._claimed: set[Path] = set()  # names given out in this run, not written yet
         self._old_resume_names: dict[str, str] = {}  # a v1 magnet can acquire a v2 info hash
         self._unsaved: set[str] = set()  # writing their resume file failed; try again at the next save
         # removed torrents -> (their reserved folders, files still being deleted?)
-        self._cleanup: dict[str, tuple[list[Path], bool]] = {}
+        self._cleanup: dict[str, tuple[list[Path], list[Path], bool]] = {}  # private, made by us, deleting?
         self.files_ready: list[str] = []  # metadata arrived for these; the UI shows a file picker
         # The latest status of each torrent. libtorrent sends only the ones that
         # changed (state_update_alert), so a quiet torrent costs nothing.
@@ -720,17 +766,76 @@ class Engine:
         return key
 
     def _isolate_download(self, atp: lt.add_torrent_params, key: str, parent: Path) -> None:
-        final = new_download_folder(parent, key)
+        """Save into `parent` under the torrent's own name, or "name (2)" if
+        that is taken: never into a file or folder that is already there. With
+        a folder for unfinished downloads, it downloads there and moves to
+        `parent` when finished. A magnet's name isn't known yet: it waits in a
+        private folder until its file list arrives (see _place)."""
+        parent = parent.expanduser().resolve()
+        parent.mkdir(parents=True, exist_ok=True)
         staging = self.cfg.incomplete_dir
-        if staging and staging.expanduser().resolve() != final.parent:
-            try:
-                atp.save_path = str(new_download_folder(staging, key))
-            except OSError:
-                final.rmdir()
-                raise
-            self._destinations[key] = str(final)
-        else:
-            atp.save_path = str(final)
+        work = staging.expanduser().resolve() if staging else parent
+        if work != parent:
+            work.mkdir(parents=True, exist_ok=True)
+            self._destinations[key] = str(parent)
+        if atp.ti is None:
+            atp.save_path = str(new_download_folder(work, key))
+            self._unplaced[key] = work
+            return
+        name = self._claim(atp.ti, [work, parent])
+        renamed = renamed_paths(atp.ti, name)
+        if name != content_layout(atp.ti)[0]:
+            atp.renamed_files = renamed
+        atp.save_path = str(work)
+        self._own.add(key)
+
+    def _claim(self, ti: lt.torrent_info, folders: list[Path]) -> str:
+        """A name for the torrent's content that is free in all `folders`;
+        for a folder, it is created in the first one so nothing else takes it."""
+        name, folder = content_layout(ti)
+        for n in range(1, 10_000):
+            candidate = numbered(name, n, folder)
+            paths = [f / candidate for f in folders]
+            if any(p in self._claimed or p.exists() or p.is_symlink() for p in paths):
+                continue
+            if folder:
+                try:
+                    paths[0].mkdir()  # fails if something got there first
+                except FileExistsError:
+                    continue
+            self._claimed.add(paths[0])  # the others are checked again when it gets there
+            return candidate
+        raise OSError(tr("no free name for {name}", name=name))
+
+    def _place(self, h: lt.torrent_handle) -> None:
+        """A magnet's file list arrived: move it out of its private folder,
+        under its own name (or a numbered one) in the folder it belongs in."""
+        key = key_of(h)
+        folder = self._unplaced.pop(key, None)
+        ti = h.torrent_file()
+        if folder is None or ti is None:
+            return
+        dest = self._destinations.get(key)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            name = self._claim(ti, [folder, *([Path(dest)] if dest else [])])
+        except OSError as e:
+            self.log(tr("couldn't move files: {error}", error=e))
+            return
+        self._own.add(key)
+        if name != content_layout(ti)[0]:
+            for index, path in renamed_paths(ti, name).items():
+                h.rename_file(index, path)
+        self._placing.add(key)
+        h.move_storage(str(folder), lt.move_flags_t.fail_if_exist)
+        self.save_resume(h)
+
+    def content_path(self, h: lt.torrent_handle) -> Path:
+        """The torrent's file, or its folder, as saved on disk."""
+        st = h.status()
+        ti = h.torrent_file() if st.has_metadata else None
+        name = content_layout(ti)[0] if ti is not None else st.name
+        return Path(st.save_path) / name
 
     def _wait_for_file_choice(self, atp: lt.add_torrent_params, key: str) -> None:
         # Set priorities before libtorrent sees the torrent, including when
@@ -815,6 +920,11 @@ class Engine:
                         self._isolate_download(atp, key, self.cfg.save_path)
                     if dest:
                         self._destinations[key] = os.fsdecode(dest)
+                    place = entry.get(PLACE_KEY)
+                    if isinstance(place, bytes) and place:
+                        self._unplaced[key] = Path(os.fsdecode(place))
+                    if entry.get(OWN_KEY):
+                        self._own.add(key)
                     if entry.get(CHOOSE_KEY):
                         self._wait_for_file_choice(atp, key)
                 label = entry.get(LABEL_KEY)
@@ -855,14 +965,20 @@ class Engine:
                 self._file_choices.pop(added_key, None)
                 self._held.discard(added_key)
                 self.labels.pop(added_key, None)
+                self._unplaced.pop(added_key, None)
                 dest = self._destinations.pop(added_key, None)
-                remove_if_empty([Path(a.params.save_path), *([Path(dest)] if dest else [])])
+                made = []
+                if added_key in self._own and a.params.ti is not None:
+                    made = [Path(a.params.save_path) / content_layout(a.params.ti)[0]]
+                    self._own.discard(added_key)
+                remove_if_empty([Path(a.params.save_path), *([Path(dest)] if dest else [])], made)
                 self.log(tr("add failed: {error}", error=a.error.message()))
                 return
             h = a.handle
             self.handles[added_key] = h
             key = self._refresh_key(h)
             if h.status().has_metadata:
+                self._place(h)  # its file list came before the last run ended
                 self._report_file_choice(key)
             self.save_resume(h)  # persist right away so it survives a crash
         elif isinstance(a, (lt.metadata_received_alert, lt.torrent_finished_alert)):
@@ -873,6 +989,7 @@ class Engine:
                      else tr("finished, now seeding: {name}", name=name))
             key = self._refresh_key(a.handle)
             if isinstance(a, lt.metadata_received_alert):
+                self._place(a.handle)
                 self._report_file_choice(key)
             elif key not in self._file_choices:
                 self.mark_files(a.handle)  # also covers files that were finished before a restart
@@ -904,6 +1021,10 @@ class Engine:
                 entry[DEST_KEY] = os.fsencode(self._destinations[key])
             if self.labels.get(key):
                 entry[LABEL_KEY] = self.labels[key].encode()
+            if key in self._unplaced:
+                entry[PLACE_KEY] = os.fsencode(self._unplaced[key])
+            if key in self._own:
+                entry[OWN_KEY] = 1
             data = lt.bencode(entry)
             target = self.torrents_dir / f"{key}{RESUME}"
             if not self._write_atomically(target, data, params_name(a.params),
@@ -928,6 +1049,11 @@ class Engine:
             remove_if_empty([Path(old)])  # the folder it came from, e.g. in the one for unfinished downloads
             if a.handle.is_valid():
                 key = key_of(a.handle)
+                if key in self._placing:  # out of its private folder
+                    self._placing.discard(key)
+                    st = a.handle.status()
+                    if st.is_finished and key not in self._file_choices:  # finished before it was placed
+                        self._finished(a.handle)
                 dest = self._destinations.get(key)
                 if dest and Path(a.handle.status().save_path) == Path(dest):
                     del self._destinations[key]  # it has arrived
@@ -938,6 +1064,8 @@ class Engine:
                 self.save_resume(a.handle)
         elif isinstance(a, lt.storage_moved_failed_alert):
             self.log(tr("couldn't move files: {error}", error=a.message()))
+            if a.handle.is_valid():
+                self._placing.discard(key_of(a.handle))
             if a.handle.is_valid() and key_of(a.handle) in self._hook_after_move:
                 self._hook_after_move.discard(key_of(a.handle))
                 self._run_on_finish(a.handle)  # where the files are, then
@@ -988,8 +1116,8 @@ class Engine:
     def _clean_up_folders(self, key: str, deleted: bool) -> None:
         """A removed torrent is gone from the session (or its files are
         deleted): delete the folders reserved for it if they're empty."""
-        folders, deleting = self._cleanup.get(key, ([], False))
-        remove_if_empty(folders)
+        folders, made, deleting = self._cleanup.get(key, ([], [], False))
+        remove_if_empty(folders, made)
         if deleted or not deleting:
             self._cleanup.pop(key, None)
 
@@ -1027,9 +1155,12 @@ class Engine:
             for index in indexes:
                 if old in index:
                     index[key] = index.pop(old)
-            if old in self._held:
-                self._held.discard(old)
-                self._held.add(key)
+            if old in self._unplaced:
+                self._unplaced[key] = self._unplaced.pop(old)
+            for marks in (self._held, self._placing, self._own):
+                if old in marks:
+                    marks.discard(old)
+                    marks.add(key)
         return key
 
     def save_resume(self, h: lt.torrent_handle) -> None:
@@ -1075,10 +1206,12 @@ class Engine:
         """Drop a torrent from the session and forget it; optionally delete its data."""
         key = key_of(h)
         # Its folders go once libtorrent is done with them (and only if empty)
-        folders = [Path(h.status().save_path)]
+        st = h.status()
+        folders = [Path(st.save_path)]
         if key in self._destinations:
             folders.append(Path(self._destinations[key]))
-        self._cleanup[key] = (folders, delete_files)
+        made = [self.content_path(h)] if key in self._own and key not in self._unplaced else []
+        self._cleanup[key] = (folders, made, delete_files)
         self.ses.remove_torrent(h, lt.session.delete_files if delete_files else 0)
         forget_files(self.torrents_dir, key)
         old_name = self._old_resume_names.pop(key, None)
@@ -1089,6 +1222,9 @@ class Engine:
         self._destinations.pop(key, None)
         self._file_choices.pop(key, None)
         self._held.discard(key)
+        self._unplaced.pop(key, None)
+        self._placing.discard(key)
+        self._own.discard(key)
         self.labels.pop(key, None)
         self._hook_after_move.discard(key)
         self.disk_errors.pop(key, None)
@@ -1144,13 +1280,41 @@ class Engine:
         One that is still in the folder for unfinished downloads stays there,
         and goes to `folder` when it finishes."""
         key = key_of(h)
-        target = new_download_folder(folder, key)
+        folder = Path(folder).expanduser().resolve()
         if key in self._destinations and (not h.status().is_finished or key in self._file_choices):
-            self._destinations[key] = str(target)
+            self._destinations[key] = str(folder)
+        elif key in self._unplaced:  # no file list yet: it goes there once it has one
+            self._unplaced[key] = folder
         else:
             self._destinations.pop(key, None)
-            h.move_storage(str(target), lt.move_flags_t.fail_if_exist)
+            self._relocate(h, folder)
         self.save_resume(h)
+
+    def _relocate(self, h: lt.torrent_handle, folder: Path) -> None:
+        """Move the torrent's files into `folder`, under its name or a numbered
+        one if that is taken there. Never over anything already there."""
+        ti = h.torrent_file()
+        folder.mkdir(parents=True, exist_ok=True)
+        if ti is not None:
+            current, is_folder = content_layout(ti)
+            here = Path(h.status().save_path).resolve()
+            if here != folder:
+                # The files are renamed where they are, then moved: the name must
+                # be free in both folders (apart from the torrent's own files).
+                base = h.status().name or current  # the torrent's own name, not "name (2)"
+                n = 1
+                while True:
+                    new = numbered(base, n, is_folder)
+                    taken = [p for p in (folder / new, here / new)
+                             if p.exists() or p.is_symlink() or p in self._claimed]
+                    if not taken or (new == current and taken == [here / new]):
+                        break
+                    n += 1
+                self._claimed.add(folder / new)
+                if new != current:
+                    for index, path in renamed_paths(ti, new).items():
+                        h.rename_file(index, path)
+        h.move_storage(str(folder), lt.move_flags_t.fail_if_exist)
 
     # -- labels ---------------------------------------------------------------
     def label_folder(self, label: str) -> Path:
@@ -1201,14 +1365,22 @@ class Engine:
         return self._error_files.get(key, "") if has_error(st) else ""
 
     def destination(self, h: lt.torrent_handle) -> Path:
-        """Where a torrent's files end up: its save folder, or the folder it
-        moves to when it finishes."""
-        return Path(self._destinations.get(key_of(h)) or h.status().save_path)
+        """Where a torrent's files end up: its save folder, the folder it moves
+        to when it finishes, or (a magnet without its file list yet) the one it
+        goes to once the file list arrives."""
+        key = key_of(h)
+        if key in self._destinations:
+            return Path(self._destinations[key])
+        if key in self._unplaced:
+            return self._unplaced[key]
+        return Path(h.status().save_path)
 
     def _finished(self, h: lt.torrent_handle) -> None:
         """A download is complete: move it to its folder, then run on_finish.
         Only for data downloaded in this run, not a torrent that was already
         complete when Avilys started or whose files were checked again."""
+        if key_of(h) in self._placing or key_of(h) in self._unplaced:
+            return  # still in its private folder: done once it has moved out
         moving = self._move_to_destination(h)
         if not self.cfg.on_finish.strip() or h.status().total_payload_download == 0:
             return
@@ -1220,7 +1392,7 @@ class Engine:
     def _run_on_finish(self, h: lt.torrent_handle) -> None:
         st = h.status()
         folder = Path(st.save_path)
-        values = {"name": st.name, "path": str(folder / st.name), "folder": str(folder),
+        values = {"name": st.name, "path": str(self.content_path(h)), "folder": str(folder),
                   "hash": key_of(h), "label": self.labels.get(key_of(h), "")}
         try:
             args = hook_command(self.cfg.on_finish, values)
@@ -1242,11 +1414,10 @@ class Engine:
             del self._destinations[key_of(h)]
             return False
         try:
-            Path(dest).mkdir(parents=True, exist_ok=True)
+            self._relocate(h, Path(dest))  # storage_moved_alert clears the entry
         except OSError as e:
             self.log(tr("couldn't move files: {error}", error=e))
             return False
-        h.move_storage(dest, lt.move_flags_t.fail_if_exist)  # storage_moved_alert clears the entry
         return True
 
     # -- is the port reachable? ---------------------------------------------------

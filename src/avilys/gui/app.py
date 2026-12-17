@@ -752,8 +752,7 @@ class MainWindow(QMainWindow):
 
     def open_folder(self, h) -> None:
         """A multi-file torrent's own folder; for a single file, its folder with the file selected."""
-        st = h.status()
-        target = Path(st.save_path) / st.name
+        target = self.engine.content_path(h)
         if target.is_dir():
             files.open_path(target)
         else:

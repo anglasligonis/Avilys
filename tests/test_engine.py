@@ -208,10 +208,10 @@ def test_a_failed_resume_save_does_not_stop_other_events(tmp_path, monkeypatch):
 
 
 def test_removing_a_torrent_leaves_no_empty_folders(tmp_path):
-    """Each download gets a folder of its own (two, with a folder for
-    unfinished downloads). Removing the torrent, or cancelling a magnet's file
-    picker, deletes them if empty. Folders with files, and folders the user
-    picked, stay."""
+    """A magnet waits in a private folder until its file list arrives; a
+    multi-file torrent gets a folder Avilys names. Removing the torrent, or
+    cancelling a magnet's file picker, deletes those if empty. Folders with
+    files, the save folders themselves, and folders the user picked, stay."""
     save, staging = tmp_path / "a" / "data", tmp_path / "unfinished"
     eng = engine(tmp_path, "a", incomplete_dir=staging)
     folders = lambda: sorted(p.name for p in (*save.iterdir(), *staging.iterdir()))  # noqa: E731
@@ -219,7 +219,7 @@ def test_removing_a_torrent_leaves_no_empty_folders(tmp_path):
     # A magnet that never got its file list
     key = eng.add("magnet:?xt=urn:btih:" + "3" * 40 + "&dn=nothing")
     wait_for(eng, lambda: key in eng.handles)
-    assert len(folders()) == 2  # one to download into, one to move to when done
+    assert len(folders()) == 1 and folders()[0].startswith("Avilys-")  # in the unfinished folder
     eng.remove(eng.handles[key])
     wait_for(eng, lambda: folders() == [])
 
@@ -236,11 +236,11 @@ def test_removing_a_torrent_leaves_no_empty_folders(tmp_path):
     (Path(h.status().save_path) / "payload.bin").write_bytes((src / "payload.bin").read_bytes())
     h.force_recheck()
     wait_for(eng, lambda: eng.handles[key].status().is_seeding
-             and Path(h.status().save_path).parent == save)  # moved out of the unfinished folder
-    kept = Path(h.status().save_path)
+             and Path(h.status().save_path) == save)  # moved out of the unfinished folder
+    assert folders() == ["payload.bin"]
     eng.remove(h, delete_files=True)
     wait_for(eng, lambda: folders() == [])
-    assert not kept.exists()
+    assert save.is_dir() and staging.is_dir()  # the save folders themselves, never
 
     # Removed without deleting files: the files and their folder stay
     other = tmp_path / "src2"
@@ -369,7 +369,7 @@ def test_move_sequential_and_per_torrent_limits(tmp_path):
 
     target = tmp_path / "elsewhere"
     eng.move(h, target)
-    wait_for(eng, lambda: Path(h.status().save_path).parent == target)
+    wait_for(eng, lambda: Path(h.status().save_path) == target.resolve())
     assert (Path(h.status().save_path) / "payload.bin").exists()
     assert not (data / "payload.bin").exists()
     eng.shutdown()
@@ -397,11 +397,11 @@ def test_unfinished_downloads_use_their_own_folder(tmp_path):
     wait_for(leecher, lambda: leecher.handles, others=[seeder])
     h = leecher.handles[key]
     stage = Path(h.status().save_path)
-    assert stage.parent == staging and leecher.destination(h).parent == final
+    assert stage == staging.resolve() and leecher.destination(h) == final.resolve()
     # "Move to" on an unfinished download only changes where it will end up
     leecher.move(h, later)
     moved_to = leecher.destination(h)
-    assert Path(h.status().save_path) == stage and moved_to.parent == later
+    assert Path(h.status().save_path) == stage and moved_to == later.resolve()
 
     # The destination is kept in the resume file, so it survives a restart
     resume = tmp_path / "leecher" / "state" / "torrents" / f"{key}.resume"
@@ -1014,7 +1014,8 @@ def test_labels_pick_the_folder_survive_a_restart_and_move_files(tmp_path):
     magnet = eng.add_params(parse_source("magnet:?xt=urn:btih:" + "d" * 40), label="Misc")
     wait_for(eng, lambda: {key, magnet} <= eng.handles.keys() and eng._pending_saves == 0)
     h = eng.handles[key]
-    assert Path(h.status().save_path).parent == movies.resolve()
+    assert Path(h.status().save_path) == movies.resolve()
+    # A magnet waits in a private folder until its file list arrives
     assert Path(eng.handles[magnet].status().save_path).parent == eng.cfg.save_path.resolve()
     eng.shutdown()
 
@@ -1025,9 +1026,9 @@ def test_labels_pick_the_folder_survive_a_restart_and_move_files(tmp_path):
     h = eng.handles[key]
     assert not eng.set_label(h, "Movies")  # already there: nothing moves
     assert eng.set_label(h, "Linux")  # its own folder: the files follow
-    wait_for(eng, lambda: Path(h.status().save_path).parent == linux.resolve())
+    wait_for(eng, lambda: Path(h.status().save_path) == linux.resolve())
     assert not eng.set_label(h, "")  # no label: the files stay
-    assert key not in eng.labels and Path(h.status().save_path).parent == linux.resolve()
+    assert key not in eng.labels and Path(h.status().save_path) == linux.resolve()
     eng.drop_label("Misc")
     assert eng.labels == {}
     wait_for(eng, lambda: eng._pending_saves == 0)
@@ -1080,7 +1081,133 @@ def test_on_finish_runs_once_files_are_in_place(tmp_path):
     wait_for(leecher, lambda: out.exists() and out.read_text().count("\n") == 1, others=[seeder])
     name, path, label = eval(out.read_text())
     assert (name, label) == ("payload.bin", "Linux")
-    assert Path(path).parent.parent == final.resolve() and Path(path).is_file()  # moved out of partial/
+    assert Path(path).parent == final.resolve() and Path(path).is_file()  # moved out of partial/
     assert seeder.hooks_run == []
     leecher.shutdown()
     seeder.shutdown()
+
+
+# -- where downloads go ----------------------------------------------------
+def folder_torrent(root: Path, out: Path, name: str = "Album") -> Path:
+    folder = root / name
+    folder.mkdir(parents=True)
+    for f, n in (("a.bin", 40_000), ("b.bin", 30_000)):
+        (folder / f).write_bytes(os.urandom(n))
+    fs = lt.file_storage()
+    lt.add_files(fs, str(folder))
+    ct = lt.create_torrent(fs)
+    lt.set_piece_hashes(ct, str(root))
+    out.write_bytes(lt.bencode(ct.generate()))
+    return out
+
+
+def test_downloads_get_their_own_name_and_never_a_taken_one(tmp_path):
+    """No private folder: a download is saved as itself in the save folder, or
+    as "name (2)" etc. if that name is taken. What was there is never touched."""
+    src = tmp_path / "src"
+    (src / "one").mkdir(parents=True)
+    single = make_torrent(src / "one", tmp_path / "one.torrent", size=64 * 1024)
+    multi = folder_torrent(src / "multi", tmp_path / "multi.torrent")
+    save = tmp_path / "a" / "data"
+    save.mkdir(parents=True)
+    (save / "payload.bin").write_bytes(b"mine")   # the single file's name is taken
+    (save / "Album").mkdir()                       # so is the folder's, by an empty folder
+    (save / "Album (2)").write_bytes(b"a file")    # and by a file
+
+    eng = engine(tmp_path, "a")
+    k1 = eng.add(str(single))
+    k2 = eng.add(str(multi))
+    wait_for(eng, lambda: {k1, k2} <= eng.handles.keys())
+    p1, p2 = (eng.content_path(eng.handles[k]) for k in (k1, k2))
+    assert (p1.parent, p1.name) == (save.resolve(), "payload (2).bin")
+    assert (p2.parent, p2.name) == (save.resolve(), "Album (3)") and p2.is_dir()
+    # Files go in for real: copy the data in and check it
+    (save / "payload (2).bin").write_bytes((src / "one" / "payload.bin").read_bytes())
+    for f in ("a.bin", "b.bin"):
+        (p2 / f).write_bytes((src / "multi" / "Album" / f).read_bytes())
+    for k in (k1, k2):
+        eng.handles[k].force_recheck()
+    wait_for(eng, lambda: all(eng.handles[k].status().is_seeding for k in (k1, k2)))
+    assert (save / "payload.bin").read_bytes() == b"mine"
+    assert (save / "Album").is_dir() and not any((save / "Album").iterdir())
+    assert (save / "Album (2)").read_bytes() == b"a file"
+    assert sorted(p.name for p in save.iterdir()) == ["Album", "Album (2)", "Album (3)", "payload (2).bin",
+                                                     "payload.bin"]  # no Avilys-… folders
+    eng.shutdown()
+
+    # The chosen names survive a restart (libtorrent keeps renamed files)
+    eng = engine(tmp_path, "a")
+    assert eng.resume_all() == 2
+    wait_for(eng, lambda: {k1, k2} <= eng.handles.keys()
+             and all(eng.handles[k].status().is_seeding for k in (k1, k2)))
+    assert eng.content_path(eng.handles[k2]).name == "Album (3)"
+
+    # Moving: numbered from the torrent's own name. The files are renamed where
+    # they are first, so the name must be free in both folders: not "Album"
+    # (taken there) nor "Album (2)" (the user's file here). It keeps "Album (3)".
+    there = tmp_path / "there"
+    (there / "Album").mkdir(parents=True)
+    eng.move(eng.handles[k2], there)
+    wait_for(eng, lambda: Path(eng.handles[k2].status().save_path) == there.resolve())
+    assert eng.content_path(eng.handles[k2]) == there.resolve() / "Album (3)"
+    assert not any((there / "Album").iterdir())
+    assert (there / "Album (3)" / "a.bin").exists()
+    assert (save / "Album (2)").read_bytes() == b"a file"
+    # Free in the new folder but the user's file where it is now: keeps its number
+    elsewhere = tmp_path / "elsewhere"
+    eng.move(eng.handles[k1], elsewhere)
+    wait_for(eng, lambda: Path(eng.handles[k1].status().save_path) == elsewhere.resolve())
+    assert eng.content_path(eng.handles[k1]) == elsewhere.resolve() / "payload (2).bin"
+    assert (save / "payload.bin").read_bytes() == b"mine"
+    # Free in both: its own name back
+    third = tmp_path / "third"
+    eng.move(eng.handles[k1], third)
+    wait_for(eng, lambda: Path(eng.handles[k1].status().save_path) == third.resolve())
+    assert eng.content_path(eng.handles[k1]) == third.resolve() / "payload.bin"
+    eng.shutdown()
+
+
+def test_a_magnet_moves_to_its_own_name_when_its_files_are_known(tmp_path):
+    seeder, leecher, torrent = seeding_pair(tmp_path, files={"a.bin": 65536, "b.bin": 65536})
+    save = leecher.cfg.save_path
+    (save / "pack").mkdir()  # its name is taken
+    magnet = f"magnet:?xt=urn:btih:{lt.torrent_info(str(torrent)).info_hashes().v1}&dn=pack"
+    key = leecher.add(magnet)
+    wait_for(leecher, lambda: key in leecher.handles, others=[seeder])
+    h = leecher.handles[key]
+    assert Path(h.status().save_path).name.startswith("Avilys-")  # private until the file list arrives
+    h.connect_peer(("127.0.0.1", seeder.ses.listen_port()))
+    wait_for(leecher, lambda: h.status().is_seeding and Path(h.status().save_path) == save.resolve(),
+             others=[seeder])
+    assert leecher.content_path(h) == save.resolve() / "pack (2)"
+    assert (save / "pack (2)" / "a.bin").read_bytes() == (seeder.cfg.save_path / "pack" / "a.bin").read_bytes()
+    assert not any((save / "pack").iterdir())
+    wait_for(leecher, lambda: sorted(p.name for p in save.iterdir()) == ["pack", "pack (2)"],
+             others=[seeder])  # the private folder is gone once the move is handled
+    leecher.shutdown()
+    seeder.shutdown()
+
+
+def test_removing_leaves_the_folders_avilys_did_not_make(tmp_path):
+    src = tmp_path / "src"
+    multi = folder_torrent(src, tmp_path / "multi.torrent")
+    save = tmp_path / "a" / "data"
+    eng = engine(tmp_path, "a")
+    key = eng.add(str(multi))
+    wait_for(eng, lambda: key in eng.handles)
+    made = eng.content_path(eng.handles[key])
+    assert made == save.resolve() / "Album" and made.is_dir()
+    eng.remove(eng.handles[key])  # nothing downloaded yet: its empty folder goes
+    wait_for(eng, lambda: not made.exists())
+    assert save.is_dir()  # never the save folder itself
+
+    # Reusing a folder the user already has: it stays, even when empty
+    mine = tmp_path / "mine"
+    (mine / "Album").mkdir(parents=True)
+    key = eng.add(str(multi), mine, reuse_existing=True)
+    wait_for(eng, lambda: key in eng.handles)
+    eng.remove(eng.handles[key])
+    eng.pump(0.5)
+    eng.pump(0.5)
+    assert (mine / "Album").is_dir()
+    eng.shutdown()
