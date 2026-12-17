@@ -81,9 +81,11 @@ avilys-gui                    # or: avilys gui
   and files wait until you confirm the selection.
 - A download is saved in the save folder under its own name. If that name is
   taken, it becomes `name (2)`, `name (3)` and so on, as in a browser: Avilys
-  never writes into a file or folder that was already there. A magnet link
-  waits in a private `Avilys-…` folder until its file list arrives, then
-  moves out. Moving a download, or finishing one that downloaded in the
+  never writes into a file or folder that was already there. A magnet link's
+  name isn't known until its file list arrives: until then it waits in a
+  private `Avilys-…` folder. If you choose its files, it moves out as soon as
+  the list arrives; otherwise it downloads there and moves out when finished
+  (files being downloaded into can't be renamed on Windows). Moving a download, or finishing one that downloaded in the
   folder for unfinished downloads, follows the same rule. To seed files you
   already have, select their folder and check **Reuse existing files in this
   folder**. Enable this only when you trust the torrent and intend to let it

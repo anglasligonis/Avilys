@@ -367,7 +367,9 @@ def test_peers_flags_pieces_and_speed_graph(tmp_path):
     assert cell.text() == "Lithuania" and not cell.icon().isNull()
     # Once the handshake is done, the seeder counts as a connected seed
     spin(app, lambda: (win.refresh(), win.details.tabText(2) == "Peers (1)")[1], [seeder])
-    assert win.proxy.index(0, TorrentModel.SEEDS_PEERS).data() == "1 / 0"
+    # The table shows what libtorrent last reported, up to a refresh behind the Peers tab
+    spin(app, lambda: (win.refresh(), win.proxy.index(0, TorrentModel.SEEDS_PEERS).data() == "1 / 0")[1],
+         [seeder])
     assert win.details.peers.item(0, 2).text() != "Connecting…"
 
     win.details.setCurrentWidget(win.details.pieces_page)

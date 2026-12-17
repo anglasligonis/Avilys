@@ -1184,6 +1184,29 @@ def test_a_magnet_moves_to_its_own_name_when_its_files_are_known(tmp_path):
     assert not any((save / "pack").iterdir())
     wait_for(leecher, lambda: sorted(p.name for p in save.iterdir()) == ["pack", "pack (2)"],
              others=[seeder])  # the private folder is gone once the move is handled
+    # Moved only once finished: renaming files being downloaded into fails on Windows
+    events = list(leecher.events)
+    finished = next(i for i, e in enumerate(events) if "finished, now seeding" in e)
+    moved = next(i for i, e in enumerate(events) if "moved storage" in e)
+    assert finished < moved
+    leecher.shutdown()
+    seeder.shutdown()
+
+
+def test_a_magnet_waiting_for_a_file_choice_moves_as_soon_as_its_list_arrives(tmp_path):
+    """Nothing is written before files are chosen, so it can take its name at once."""
+    seeder, leecher, torrent = seeding_pair(tmp_path, files={"a.bin": 65536, "b.bin": 65536})
+    save = leecher.cfg.save_path
+    (save / "pack").mkdir()
+    magnet = f"magnet:?xt=urn:btih:{lt.torrent_info(str(torrent)).info_hashes().v1}"
+    key = leecher.add_params(lt.parse_magnet_uri(magnet), choose_files=True)
+    wait_for(leecher, lambda: key in leecher.handles, others=[seeder])
+    h = leecher.handles[key]
+    h.connect_peer(("127.0.0.1", seeder.ses.listen_port()))
+    wait_for(leecher, lambda: bool(leecher.files_ready) and Path(h.status().save_path) == save.resolve(),
+             others=[seeder])
+    assert leecher.content_path(h) == save.resolve() / "pack (2)"
+    wait_for(leecher, lambda: sorted(p.name for p in save.iterdir()) == ["pack", "pack (2)"], others=[seeder])
     leecher.shutdown()
     seeder.shutdown()
 
