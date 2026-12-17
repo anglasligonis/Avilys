@@ -189,6 +189,12 @@ class FileChoice(Enum):
     READY = auto()
     APPLYING = auto()
 
+# A move that fails is tried again this many times, this many seconds apart:
+# on Windows a file can be locked for a moment (an antivirus scanning a
+# finished download, or libtorrent still releasing it after a check).
+MOVE_TRIES = 4
+MOVE_RETRY_AFTER = 3.0
+
 # After this long connected to peers with none connecting to us, say so.
 UNREACHABLE_AFTER = 180.0
 
@@ -651,6 +657,8 @@ class Engine:
         self._placing: set[str] = set()  # moving out of that private folder now
         self._own: set[str] = set()  # torrents whose folder name Avilys picked
         self._claimed: set[Path] = set()  # names given out in this run, not written yet
+        self._moves: dict[str, tuple[Path, int]] = {}  # moving now: target folder, attempts so far
+        self._move_retries: dict[str, float] = {}  # failed moves: when to try again (monotonic)
         self._old_resume_names: dict[str, str] = {}  # a v1 magnet can acquire a v2 info hash
         self._unsaved: set[str] = set()  # writing their resume file failed; try again at the next save
         # removed torrents -> (their reserved folders, files still being deleted?)
@@ -830,8 +838,27 @@ class Engine:
             for index, path in renamed_paths(ti, name).items():
                 h.rename_file(index, path)
         self._placing.add(key)
-        h.move_storage(str(folder), lt.move_flags_t.fail_if_exist)
+        self._start_move(h, folder)
         self.save_resume(h)
+
+    def _start_move(self, h: lt.torrent_handle, folder: Path, attempt: int = 1) -> None:
+        self._moves[key_of(h)] = (folder, attempt)
+        h.move_storage(str(folder), lt.move_flags_t.fail_if_exist)
+
+    def _retry_moves(self, now: float | None = None) -> None:
+        """Try failed moves again once their time has come (see MOVE_TRIES)."""
+        now = time.monotonic() if now is None else now
+        for key, when in list(self._move_retries.items()):
+            if when > now:
+                continue
+            del self._move_retries[key]
+            h = self.handles.get(key)
+            move = self._moves.get(key)
+            if h is None or not h.is_valid() or move is None:
+                self._moves.pop(key, None)
+                continue
+            folder, attempt = move
+            self._start_move(h, folder, attempt + 1)
 
     def content_path(self, h: lt.torrent_handle) -> Path:
         """The torrent's file, or its folder, as saved on disk."""
@@ -959,6 +986,8 @@ class Engine:
                 self._handle_alert(a)
             except (RuntimeError, OSError) as err:  # never let one alert drop the rest
                 self.log(tr("ignored {what}: {error}", what=type(a).__name__, error=err))
+        if self._move_retries:
+            self._retry_moves()
 
     def _handle_alert(self, a: lt.alert) -> None:
         if isinstance(a, lt.add_torrent_alert):
@@ -1054,6 +1083,7 @@ class Engine:
             remove_if_empty([Path(old)])  # the folder it came from, e.g. in the one for unfinished downloads
             if a.handle.is_valid():
                 key = key_of(a.handle)
+                self._moves.pop(key, None)
                 if key in self._placing:  # out of its private folder
                     self._placing.discard(key)
                     st = a.handle.status()
@@ -1068,6 +1098,13 @@ class Engine:
                 self.mark_files(a.handle)  # a move to another drive copies files without the mark
                 self.save_resume(a.handle)
         elif isinstance(a, lt.storage_moved_failed_alert):
+            key = key_of(a.handle) if a.handle.is_valid() else ""
+            move = self._moves.get(key)
+            if move is not None and move[1] < MOVE_TRIES:
+                self.log(tr("couldn't move files yet, trying again: {error}", error=a.message()))
+                self._move_retries[key] = time.monotonic() + MOVE_RETRY_AFTER
+                return
+            self._moves.pop(key, None)
             self.log(tr("couldn't move files: {error}", error=a.message()))
             if a.handle.is_valid():
                 self._placing.discard(key_of(a.handle))
@@ -1162,6 +1199,10 @@ class Engine:
                     index[key] = index.pop(old)
             if old in self._unplaced:
                 self._unplaced[key] = self._unplaced.pop(old)
+            if old in self._moves:
+                self._moves[key] = self._moves.pop(old)
+            if old in self._move_retries:
+                self._move_retries[key] = self._move_retries.pop(old)
             for marks in (self._held, self._placing, self._own):
                 if old in marks:
                     marks.discard(old)
@@ -1230,6 +1271,8 @@ class Engine:
         self._unplaced.pop(key, None)
         self._placing.discard(key)
         self._own.discard(key)
+        self._moves.pop(key, None)
+        self._move_retries.pop(key, None)
         self.labels.pop(key, None)
         self._hook_after_move.discard(key)
         self.disk_errors.pop(key, None)
@@ -1319,7 +1362,7 @@ class Engine:
                 if new != current:
                     for index, path in renamed_paths(ti, new).items():
                         h.rename_file(index, path)
-        h.move_storage(str(folder), lt.move_flags_t.fail_if_exist)
+        self._start_move(h, folder)
 
     # -- labels ---------------------------------------------------------------
     def label_folder(self, label: str) -> Path:
