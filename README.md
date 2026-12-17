@@ -79,9 +79,15 @@ avilys-gui                    # or: avilys gui
   size and free space shown. For magnet links, the file choice appears as soon
   as the file list arrives from peers. A pending choice survives a restart,
   and files wait until you confirm the selection.
-- Each new download gets its own subfolder. To seed files you already have,
-  select their folder and check **Reuse existing files in this folder**.
-  Enable this only when you trust the torrent and intend to let it write there.
+- A download is saved in the save folder under its own name. If that name is
+  taken, it becomes `name (2)`, `name (3)` and so on, as in a browser: Avilys
+  never writes into a file or folder that was already there. A magnet link
+  waits in a private `Avilys-…` folder until its file list arrives, then
+  moves out. Moving a download, or finishing one that downloaded in the
+  folder for unfinished downloads, follows the same rule. To seed files you
+  already have, select their folder and check **Reuse existing files in this
+  folder**. Enable this only when you trust the torrent and intend to let it
+  write there.
 - **Watch folder:** `.torrent` files that land in a chosen folder are added
   automatically.
 - **Labels:** right-click a torrent → **Label** to give it one, or make a new

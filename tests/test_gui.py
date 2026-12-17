@@ -165,7 +165,7 @@ def test_add_dialog_chooses_files_and_folder(tmp_path):
     (h,) = win.engine.handles.values()
     prios = h.get_file_priorities()
     assert [prios[i] for i in files] == [0 if i == cover else 4 for i in files]
-    assert Path(h.status().save_path).parent == tmp_path / "Music"
+    assert Path(h.status().save_path) == tmp_path / "Music"
 
     # The Files tab hides padding files too, and maps rows to the right files
     win.table.selectRow(0)
@@ -992,7 +992,8 @@ def test_labels_in_the_sidebar_menu_and_add_dialog(tmp_path, monkeypatch):
     (h,) = win.selected_handles()
     assert win.new_label([h]) == "Linux"
     assert win.cfg.labels == {"Linux": str(folder)}
-    spin(app, lambda: Path(h.status().save_path).parent == folder.resolve())
+    # A magnet without its file list yet goes there once the list arrives
+    spin(app, lambda: win.engine.destination(h) == folder.resolve())
     assert win.engine.labels == {key_of(h): "Linux"}
     assert json.loads((win.cfg.state_dir / "settings.json").read_text())["labels"] == {"Linux": str(folder)}
 

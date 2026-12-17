@@ -25,18 +25,22 @@ def test_download_preserves_an_existing_file(tmp_path, staged):
     wait_for(leecher, lambda: key in leecher.handles, others=[seeder])
     handle = leecher.handles[key]
     destination = leecher.destination(handle)
-    assert destination.parent == existing.parent
+    assert destination == existing.parent.resolve()  # straight into the save folder...
+    assert leecher.content_path(handle).name == "payload (2).bin"  # ...under a name that is free
     if staged:
         # Also protect a file placed at the destination while downloading.
-        (destination / "payload.bin").write_bytes(b"arrived later")
+        later = destination / "payload (2).bin"
+        later.write_bytes(b"arrived later")
     handle.connect_peer(("127.0.0.1", seeder.ses.listen_port()))
-    wait_for(leecher, lambda: handle.status().is_seeding, others=[seeder])
-    if staged:
-        wait_for(leecher, lambda: any("couldn't move files" in event for event in leecher.events))
-        assert (destination / "payload.bin").read_bytes() == b"arrived later"
-    downloaded = Path(handle.status().save_path) / "payload.bin"
+    wait_for(leecher, lambda: handle.status().is_seeding and Path(handle.status().save_path) == destination,
+             others=[seeder])
+    downloaded = leecher.content_path(handle)
+    assert downloaded.parent == destination
+    assert downloaded.name == ("payload (3).bin" if staged else "payload (2).bin")
     assert downloaded.read_bytes() == (seeder.cfg.save_path / "payload.bin").read_bytes()
     assert existing.read_bytes() == b"user data"
+    if staged:
+        assert later.read_bytes() == b"arrived later"
     leecher.shutdown()
     seeder.shutdown()
 

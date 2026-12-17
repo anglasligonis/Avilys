@@ -26,6 +26,7 @@ def plural(n: int) -> int:
 STRINGS = {
     # -- engine: errors and the event log ------------------------------------
     "restored {name} from its backup": "{name} atkurtas iš atsarginės kopijos",
+    "no free name for {name}": "nėra laisvo pavadinimo {name}",
     "couldn't run the command for finished downloads: {error}":
         "nepavyko paleisti komandos baigtiems atsisiuntimams: {error}",
     "ran {program} for {name}": "paleista {program} torentui {name}",
