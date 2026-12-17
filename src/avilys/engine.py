@@ -808,8 +808,11 @@ class Engine:
         raise OSError(tr("no free name for {name}", name=name))
 
     def _place(self, h: lt.torrent_handle) -> None:
-        """A magnet's file list arrived: move it out of its private folder,
-        under its own name (or a numbered one) in the folder it belongs in."""
+        """A magnet's file list arrived and its files are still to be chosen:
+        move it out of its private folder, under its own name (or a numbered
+        one) in the folder it belongs in. Only while nothing is being written:
+        renaming and moving files that are being downloaded into fails on
+        Windows. Other magnets move out when they finish (see _finished)."""
         key = key_of(h)
         folder = self._unplaced.pop(key, None)
         ti = h.torrent_file()
@@ -978,7 +981,8 @@ class Engine:
             self.handles[added_key] = h
             key = self._refresh_key(h)
             if h.status().has_metadata:
-                self._place(h)  # its file list came before the last run ended
+                if key in self._file_choices:  # file list from the last run, nothing chosen: nothing written
+                    self._place(h)
                 self._report_file_choice(key)
             self.save_resume(h)  # persist right away so it survives a crash
         elif isinstance(a, (lt.metadata_received_alert, lt.torrent_finished_alert)):
@@ -989,7 +993,8 @@ class Engine:
                      else tr("finished, now seeding: {name}", name=name))
             key = self._refresh_key(a.handle)
             if isinstance(a, lt.metadata_received_alert):
-                self._place(a.handle)
+                if key in self._file_choices:  # nothing is written before the choice: safe to move now
+                    self._place(a.handle)
                 self._report_file_choice(key)
             elif key not in self._file_choices:
                 self.mark_files(a.handle)  # also covers files that were finished before a restart
@@ -1379,9 +1384,23 @@ class Engine:
         """A download is complete: move it to its folder, then run on_finish.
         Only for data downloaded in this run, not a torrent that was already
         complete when Avilys started or whose files were checked again."""
-        if key_of(h) in self._placing or key_of(h) in self._unplaced:
-            return  # still in its private folder: done once it has moved out
-        moving = self._move_to_destination(h)
+        key = key_of(h)
+        if key in self._placing:
+            return  # moving out of its private folder: done once it has
+        if key in self._unplaced:  # a magnet that downloaded in its private folder
+            dest = self._destinations.pop(key, "")
+            target = Path(dest) if dest else self._unplaced[key]
+            del self._unplaced[key]
+            self._own.add(key)
+            try:
+                self._relocate(h, target)
+                moving = True
+            except OSError as e:
+                self.log(tr("couldn't move files: {error}", error=e))
+                moving = False
+            self.save_resume(h)
+        else:
+            moving = self._move_to_destination(h)
         if not self.cfg.on_finish.strip() or h.status().total_payload_download == 0:
             return
         if moving:
