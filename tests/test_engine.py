@@ -1234,3 +1234,47 @@ def test_removing_leaves_the_folders_avilys_did_not_make(tmp_path):
     eng.pump(0.5)
     assert (mine / "Album").is_dir()
     eng.shutdown()
+
+
+def test_a_failed_move_is_tried_again(tmp_path, monkeypatch):
+    """On Windows a file can be locked for a moment (an antivirus scanning a
+    finished download). A move that fails is tried again a few times."""
+    monkeypatch.setattr(engine_mod, "MOVE_RETRY_AFTER", 0.3)
+    data = tmp_path / "a" / "data"
+    data.mkdir(parents=True)
+    tfile = make_torrent(data, tmp_path / "t.torrent", size=64 * 1024)
+    eng = engine(tmp_path, "a")
+    eng.add(str(tfile), reuse_existing=True)
+    wait_for(eng, lambda: eng.handles and eng.statuses()[0].is_seeding)
+    (h,) = eng.handles.values()
+    there = tmp_path / "there"
+    there.mkdir()
+    blocker = there / "payload.bin"
+    blocker.write_bytes(b"in the way")  # makes the move fail, as a locked file would
+    eng._start_move(h, there)
+    wait_for(eng, lambda: any("trying again" in e for e in eng.events))
+    blocker.unlink()  # the lock is gone
+    wait_for(eng, lambda: Path(h.status().save_path) == there)
+    assert (there / "payload.bin").stat().st_size == 64 * 1024
+    eng.shutdown()
+
+
+def test_a_move_that_keeps_failing_gives_up(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "MOVE_RETRY_AFTER", 0.1)
+    data = tmp_path / "a" / "data"
+    data.mkdir(parents=True)
+    tfile = make_torrent(data, tmp_path / "t.torrent", size=64 * 1024)
+    eng = engine(tmp_path, "a")
+    eng.add(str(tfile), reuse_existing=True)
+    wait_for(eng, lambda: eng.handles and eng.statuses()[0].is_seeding)
+    (h,) = eng.handles.values()
+    there = tmp_path / "there"
+    there.mkdir()
+    (there / "payload.bin").write_bytes(b"stays in the way")
+    eng._start_move(h, there)
+    wait_for(eng, lambda: any(e.split(" ", 1)[1].startswith("couldn't move files:") for e in eng.events))
+    assert sum("trying again" in e for e in eng.events) == engine_mod.MOVE_TRIES - 1
+    assert not eng._moves and not eng._move_retries
+    assert Path(h.status().save_path) == data.resolve()
+    assert (there / "payload.bin").read_bytes() == b"stays in the way"
+    eng.shutdown()
