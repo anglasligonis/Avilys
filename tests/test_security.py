@@ -44,6 +44,10 @@ def test_download_preserves_an_existing_file(tmp_path, staged):
 @pytest.mark.parametrize("restart_at", ["before metadata", "after metadata", "legacy resume"])
 def test_pending_file_choice_survives_restart(tmp_path, restart_at):
     seeder, leecher, torrent = seeding_pair(tmp_path, files={"keep.bin": 65536, "skip.bin": 65536})
+    # A seed dropped while the files weren't chosen is tried again after
+    # min_reconnect_time: a minute by default, longer than these tests wait.
+    fast = {"min_reconnect_time": 1}
+    leecher.ses.apply_settings(fast)
     # A v1-only magnet acquires a v2 hash when it fetches hybrid metadata.
     magnet = f"magnet:?xt=urn:btih:{lt.torrent_info(str(torrent)).info_hashes().v1}"
     key = leecher.add_params(lt.parse_magnet_uri(magnet), choose_files=True)
@@ -61,6 +65,7 @@ def test_pending_file_choice_survives_restart(tmp_path, restart_at):
     del leecher
 
     leecher = engine(tmp_path, "leecher")
+    leecher.ses.apply_settings(fast)
     assert leecher.resume_all() == 1
     wait_for(leecher, lambda: bool(leecher.handles), others=[seeder])
     (handle,) = leecher.handles.values()
@@ -82,6 +87,74 @@ def test_pending_file_choice_survives_restart(tmp_path, restart_at):
     assert leecher.resume_all() == 1
     wait_for(leecher, lambda: bool(leecher.handles), others=[seeder])
     assert not leecher.has_pending_file_choices()
+    leecher.shutdown()
+    seeder.shutdown()
+
+
+def _keep_only(handle, name):
+    files = handle.torrent_file().files()
+    return [4 if files.file_path(i).endswith(name) else 0 for i in range(files.num_files())]
+
+
+def test_seed_dropped_while_choosing_files_is_tried_again(tmp_path):
+    """When a magnet's file list arrives with nothing chosen yet, the torrent
+    counts as complete and hangs up on the seed that sent it. Once files are
+    chosen it must connect to that seed again, not sit there with no peers."""
+    seeder, leecher, torrent = seeding_pair(tmp_path, files={"keep.bin": 65536, "skip.bin": 65536})
+    leecher.ses.apply_settings({"min_reconnect_time": 1})  # libtorrent's default waits a minute
+    magnet = f"magnet:?xt=urn:btih:{lt.torrent_info(str(torrent)).info_hashes().v1}"
+    key = leecher.add_params(lt.parse_magnet_uri(magnet), choose_files=True)
+    wait_for(leecher, lambda: key in leecher.handles, others=[seeder])
+    handle = leecher.handles[key]
+    handle.connect_peer(("127.0.0.1", seeder.ses.listen_port()))
+    # The file list arrives, and the seed is dropped: both sides look complete
+    wait_for(leecher, lambda: bool(leecher.files_ready) and handle.status().is_finished
+             and handle.status().num_peers == 0, others=[seeder])
+    # libtorrent rebuilds its list of peers to try now and then (at a restart, when
+    # a new peer turns up). Done while the torrent counts as complete, the list
+    # leaves the seed out; make that happen now rather than by chance.
+    limit = leecher.ses.get_settings()["max_failcount"]
+    leecher.ses.apply_settings({"max_failcount": limit + 1})
+    leecher.ses.apply_settings({"max_failcount": limit})
+    leecher.pump(0.2)
+    assert handle.status().connect_candidates == 0
+    leecher.choose_files(handle, _keep_only(handle, "keep.bin"))
+    wait_for(leecher, lambda: handle.status().is_finished and not leecher.has_pending_file_choices()
+             and handle.status().total_wanted_done > 0, others=[seeder])
+    leecher.shutdown()
+    seeder.shutdown()
+
+
+def test_a_saved_file_choice_waits_without_connecting(tmp_path):
+    """After a restart, a torrent whose file list is saved but whose files
+    aren't chosen yet stays paused: connected while it counts as complete, it
+    would hang up on seeds. Choosing files starts it."""
+    seeder, leecher, torrent = seeding_pair(tmp_path, files={"keep.bin": 65536, "skip.bin": 65536})
+    magnet = f"magnet:?xt=urn:btih:{lt.torrent_info(str(torrent)).info_hashes().v1}"
+    key = leecher.add_params(lt.parse_magnet_uri(magnet), choose_files=True)
+    peer = ("127.0.0.1", seeder.ses.listen_port())
+    wait_for(leecher, lambda: key in leecher.handles, others=[seeder])
+    leecher.handles[key].connect_peer(peer)
+    wait_for(leecher, lambda: bool(leecher.files_ready), others=[seeder])
+    leecher.shutdown()
+    del leecher
+
+    leecher = engine(tmp_path, "leecher")
+    assert leecher.resume_all() == 1
+    wait_for(leecher, lambda: bool(leecher.files_ready), others=[seeder])
+    (handle,) = leecher.handles.values()
+    handle.connect_peer(peer)  # as a tracker or a saved peer would
+    for _ in range(10):
+        leecher.pump(0.1)
+        seeder.pump(0.05)
+    st = handle.status()
+    assert st.flags & lt.torrent_flags.paused and not st.flags & lt.torrent_flags.auto_managed
+    assert st.num_peers == 0 and st.num_connections == 0
+    leecher.choose_files(handle, _keep_only(handle, "keep.bin"))
+    handle.connect_peer(peer)
+    wait_for(leecher, lambda: handle.status().is_finished and not leecher.has_pending_file_choices()
+             and handle.status().total_wanted_done > 0, others=[seeder])
+    assert handle.flags() & lt.torrent_flags.auto_managed
     leecher.shutdown()
     seeder.shutdown()
 

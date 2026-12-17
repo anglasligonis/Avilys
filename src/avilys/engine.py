@@ -604,6 +604,7 @@ class Engine:
         self._pending_saves = 0
         self._adding: set[str] = set()   # added, waiting for add_torrent_alert
         self._file_choices: dict[str, FileChoice] = {}
+        self._held: set[str] = set()  # paused until their files are chosen (see _wait_for_file_choice)
         self._old_resume_names: dict[str, str] = {}  # a v1 magnet can acquire a v2 info hash
         self._unsaved: set[str] = set()  # writing their resume file failed; try again at the next save
         # removed torrents -> (their reserved folders, files still being deleted?)
@@ -737,6 +738,13 @@ class Engine:
         atp.flags |= lt.torrent_flags.default_dont_download
         if atp.ti is not None:
             atp.file_priorities = [0] * atp.ti.num_files()
+            # With its file list known and nothing chosen, the torrent counts as
+            # complete. Connected like that, it hangs up on seeds ("both complete"),
+            # and libtorrent doesn't try them again once files are chosen, so a
+            # small swarm can stall. It needs no peers until then: hold it.
+            atp.flags |= lt.torrent_flags.paused
+            atp.flags &= ~lt.torrent_flags.auto_managed
+            self._held.add(key)
         self._file_choices[key] = FileChoice.WAITING
 
     def _report_file_choice(self, key: str) -> None:
@@ -749,6 +757,27 @@ class Engine:
         key = key_of(h)
         self._file_choices[key] = FileChoice.APPLYING
         h.prioritize_files(priorities)
+        if key in self._held:  # libtorrent applies the priorities first, then starts it
+            self._held.discard(key)
+            h.set_flags(lt.torrent_flags.auto_managed)
+            h.resume()
+            self.changed(h)
+
+    def _look_for_peers_again(self, h: lt.torrent_handle) -> None:
+        """Files were chosen: a torrent that counted as complete has something to
+        download again. While complete it hung up on seeds, and libtorrent only
+        reconsiders them when its list of peers to try is rebuilt, which the
+        change to downloading doesn't do; with no peers to try it then never
+        connects at all (libtorrent 2.0). Changing max_failcount rebuilds every
+        torrent's list, and changing this torrent's connection limit makes it
+        look for peers again. Seeds it hung up on are tried after
+        min_reconnect_time (a minute by default)."""
+        limit = self.ses.get_settings()["max_failcount"]
+        self.ses.apply_settings({"max_failcount": limit + 1})
+        self.ses.apply_settings({"max_failcount": limit})
+        connections = h.max_connections()
+        h.set_max_connections(max(connections - 1, 1) if connections != 1 else 2)
+        h.set_max_connections(connections)
 
     def has_pending_file_choices(self) -> bool:
         return bool(self._file_choices)
@@ -824,6 +853,7 @@ class Engine:
             self._adding.discard(added_key)
             if a.error.value():
                 self._file_choices.pop(added_key, None)
+                self._held.discard(added_key)
                 self.labels.pop(added_key, None)
                 dest = self._destinations.pop(added_key, None)
                 remove_if_empty([Path(a.params.save_path), *([Path(dest)] if dest else [])])
@@ -853,6 +883,7 @@ class Engine:
                 key = key_of(a.handle)
                 if self._file_choices.get(key) is FileChoice.APPLYING:
                     del self._file_choices[key]
+                    self._look_for_peers_again(a.handle)
                     if a.handle.status().is_finished:
                         self.mark_files(a.handle)
                         self._finished(a.handle)
@@ -996,6 +1027,9 @@ class Engine:
             for index in indexes:
                 if old in index:
                     index[key] = index.pop(old)
+            if old in self._held:
+                self._held.discard(old)
+                self._held.add(key)
         return key
 
     def save_resume(self, h: lt.torrent_handle) -> None:
@@ -1054,6 +1088,7 @@ class Engine:
         self._status.pop(key, None)
         self._destinations.pop(key, None)
         self._file_choices.pop(key, None)
+        self._held.discard(key)
         self.labels.pop(key, None)
         self._hook_after_move.discard(key)
         self.disk_errors.pop(key, None)
