@@ -195,6 +195,10 @@ class FileChoice(Enum):
 MOVE_TRIES = 4
 MOVE_RETRY_AFTER = 3.0
 
+# A .torrent in the watch folder that doesn't read may still be on its way
+# there. It counts as broken once it hasn't changed for this many seconds.
+WATCH_SETTLE = 30.0
+
 # After this long connected to peers with none connecting to us, say so.
 UNREACHABLE_AFTER = 180.0
 
@@ -659,6 +663,8 @@ class Engine:
         self._claimed: set[Path] = set()  # names given out in this run, not written yet
         self._moves: dict[str, tuple[Path, int]] = {}  # moving now: target folder, attempts so far
         self._move_retries: dict[str, float] = {}  # failed moves: when to try again (monotonic)
+        # watch folder files not added yet -> (size and date, since when, the problem)
+        self._watch_waiting: dict[Path, tuple[tuple[int, int], float, str]] = {}
         self._old_resume_names: dict[str, str] = {}  # a v1 magnet can acquire a v2 info hash
         self._unsaved: set[str] = set()  # writing their resume file failed; try again at the next save
         # removed torrents -> (their reserved folders, files still being deleted?)
@@ -859,6 +865,10 @@ class Engine:
                 continue
             folder, attempt = move
             self._start_move(h, folder, attempt + 1)
+
+    def is_moving(self) -> bool:
+        """Are any files on their way to another folder, or waiting to be tried again?"""
+        return bool(self._moves)
 
     def content_path(self, h: lt.torrent_handle) -> Path:
         """The torrent's file, or its folder, as saved on disk."""
@@ -1281,18 +1291,22 @@ class Engine:
 
     def enforce_seed_ratio(self, statuses: list[lt.torrent_status] | None = None) -> None:
         """Stop seeding torrents that reached the ratio or the seeding time.
+        One with skipped files seeds what it has: libtorrent calls that
+        "finished" rather than "seeding", and the limits apply just the same.
         `statuses`: ones already at hand (e.g. from statuses(cached=True))."""
         ratio, hours = self.cfg.seed_ratio, self.cfg.seed_hours
         if ratio is None and hours is None:
             return
         for st in self.statuses() if statuses is None else statuses:
             h = st.handle
-            if not st.is_seeding or is_stopped(st):
+            if st.state not in (lt.torrent_status.states.finished, lt.torrent_status.states.seeding):
                 continue
+            if is_stopped(st) or str(st.info_hashes.get_best()) in self._file_choices:
+                continue  # with no files chosen yet, a torrent counts as finished too
             if ratio is not None and share_ratio(st) >= ratio:
                 self.pause(h)
                 self.log(tr("ratio {ratio} reached, stopped: {name}", ratio=ratio, name=st.name))
-            elif hours is not None and seconds(st.seeding_duration) >= hours * 3600:
+            elif hours is not None and seconds(st.finished_duration) >= hours * 3600:
                 self.pause(h)
                 self.log(tr("seeded for {hours} h, stopped: {name}", hours=f"{hours:g}", name=st.name))
 
@@ -1301,26 +1315,53 @@ class Engine:
     def scan_watch_dir(self) -> list[str]:
         """Add every .torrent in the watch folder, then rename it so it is
         picked up only once: .torrent.added, or .torrent.invalid if broken.
-        Returns the names added."""
+        One that may still be being copied (see WATCH_SETTLE), or that can't be
+        added for now (its save folder is on a drive that isn't connected), is
+        left there and tried again at the next scan. Returns the names added."""
         folder = self.cfg.watch_dir
         if folder is None or not Path(folder).is_dir():
             return []
         added = []
-        for f in sorted(Path(folder).glob("*.torrent")):
+        found = sorted(Path(folder).glob("*.torrent"))
+        self._watch_waiting = {f: w for f, w in self._watch_waiting.items() if f in found}
+        for f in found:
             try:
                 atp = parse_source(str(f))
                 if not self.has(atp):
                     self.add_params(atp)
                     added.append(params_name(atp))
                 done = f.with_name(f.name + ".added")
-            except (ValueError, OSError) as e:
+            except ValueError as e:
+                if self._watch_wait(f) < WATCH_SETTLE:
+                    continue
                 self.log(tr("watch folder: {error}", error=e))
                 done = f.with_name(f.name + ".invalid")
+            except OSError as e:  # nothing wrong with the file itself
+                self._watch_wait(f, tr("watch folder: {error}", error=e))
+                continue
+            self._watch_waiting.pop(f, None)
             try:
                 f.replace(done)
             except OSError as e:  # e.g. still being written; try again next scan
                 self.log(tr("watch folder: can't rename {name}: {error}", name=f.name, error=e))
         return added
+
+    def _watch_wait(self, f: Path, problem: str = "") -> float:
+        """Leave a watch folder file for the next scan. Logs `problem` once, not
+        at every scan. Returns for how many seconds the file hasn't changed."""
+        now = time.monotonic()
+        try:
+            info = f.stat()
+        except OSError:  # gone, or not readable yet
+            return 0.0
+        state = (info.st_size, info.st_mtime_ns)
+        before, since, told = self._watch_waiting.get(f, (state, now, ""))
+        if before != state:
+            since = now
+        if problem and problem != told:
+            self.log(problem)
+        self._watch_waiting[f] = (state, since, problem or told)
+        return now - since
 
     # -- per-torrent actions --------------------------------------------------
     def move(self, h: lt.torrent_handle, folder: Path) -> None:
@@ -1542,11 +1583,13 @@ class Engine:
         return out
 
     def shutdown(self, timeout: float = 10.0) -> None:
-        """Pause, flush resume data for every torrent, save DHT state."""
+        """Pause, flush resume data for every torrent, save DHT state. Files
+        being moved get the time to arrive: their resume file says where they
+        are only once they have."""
         self.ses.pause()
         self.save_all()
         deadline = time.monotonic() + timeout
-        while self._pending_saves > 0 and time.monotonic() < deadline:
+        while (self._pending_saves > 0 or self.is_moving()) and time.monotonic() < deadline:
             self.pump(0.5)
         # The 2.0 Python bindings have no session_state(); save_state() writes
         # the same bencoded layout that read_session_params() loads.

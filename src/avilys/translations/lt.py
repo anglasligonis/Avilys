@@ -189,6 +189,8 @@ STRINGS = {
     "For the selected torrents. The overall limits still apply.":
         "Pasirinktiems torentams. Bendrosios ribos taip pat galioja.",
     "Couldn't add": "Nepavyko pridėti",
+    "Avilys is already running, perhaps in a terminal. Quit it there first, then open this window again.":
+        "Avilys jau veikia, galbūt terminale. Pirmiausia išjunkite jį ten, tada vėl atidarykite šį langą.",
     "Torrent files": "Torentų failai",
     "reachable": "pasiekiamas",
     "Other peers can connect to you.": "Kiti siuntėjai gali prie jūsų prisijungti.",

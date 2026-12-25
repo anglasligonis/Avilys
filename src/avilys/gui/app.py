@@ -58,6 +58,7 @@ from .. import __version__, config, display, i18n
 from ..engine import Config, Engine, already_added, has_error, key_of, parse_source
 from ..geoip import GeoIP
 from ..i18n import N_, qt_text, tr, trn
+from ..lock import StateLock
 from ..power import SleepBlocker
 from ..update import RELEASES_PAGE, Release, is_newer
 from . import autostart, files, theme
@@ -87,6 +88,7 @@ ENCRYPTION_STATUS = {"prefer": N_("Encryption: preferred"), "require": N_("Encry
 
 LABEL_FILTER_ROLE = Qt.UserRole + 10  # a label row's label: None = all, "" = none
 
+LOCK_WAIT = 3.0  # seconds to wait for another Avilys on the same state folder to finish
 WINDOW_FILE = "window.json"  # size, position, column widths and sort order
 
 
@@ -1141,13 +1143,33 @@ def install_language(app: QApplication, choice: str) -> str:
 def run(state_dir: Path | None = None, sources: list[str] | None = None, minimized: bool = False) -> int:
     """minimized: start in the tray (used when Avilys starts with the system)."""
     from ..cli import default_state_dir
-    from .single import InstanceServer, send_to_running, server_name
+    from .single import send_to_running, server_name
 
     cfg = config.load(state_dir or default_state_dir())
     app = make_app(theme_choice=cfg.theme, language=cfg.language)
     name = server_name(cfg.state_dir)
     if send_to_running(name, sources or []):
         return 0  # the open window takes the links
+    lock = StateLock(cfg.state_dir)
+    deadline = time.monotonic() + LOCK_WAIT
+    while not lock.acquire():
+        # Another window that is just opening or closing, or terminal mode
+        if time.monotonic() >= deadline:
+            QMessageBox.warning(None, "Avilys", tr(
+                "Avilys is already running, perhaps in a terminal. Quit it there first, then open this window again."))
+            return 1
+        time.sleep(0.2)
+        if send_to_running(name, sources or []):
+            return 0
+    try:
+        return _run_window(app, cfg, name, sources or [], minimized)
+    finally:
+        lock.release()
+
+
+def _run_window(app: QApplication, cfg: Config, name: str, sources: list[str], minimized: bool) -> int:
+    from .single import InstanceServer
+
     win = MainWindow(cfg)
     server = InstanceServer(name, win)
     server.received.connect(win.accept_from_other_launch)
@@ -1155,7 +1177,7 @@ def run(state_dir: Path | None = None, sources: list[str] | None = None, minimiz
         win.show()
     elif win.tray is None:
         win.showMinimized()  # no tray to hide in
-    win._report(win.add_sources(sources or []))
+    win._report(win.add_sources(sources))
     code = app.exec()
     win.shutdown()  # covers quitting from the tray or the session ending
     return code

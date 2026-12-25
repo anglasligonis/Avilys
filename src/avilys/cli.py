@@ -13,6 +13,7 @@ import libtorrent as lt
 
 from . import __version__, config, display
 from .engine import Config, Engine, forget, saved_torrents
+from .lock import StateLock
 
 
 def default_state_dir() -> Path:
@@ -54,7 +55,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("sources", nargs="*", help="magnet links or .torrent files")
     s.add_argument("-d", "--save-path", type=Path, default=Path.home() / "Downloads")
     s.add_argument("-p", "--port", type=int, default=6881, help="listen port, TCP and UDP (default: %(default)s)")
-    s.add_argument("--encryption", choices=["prefer", "require", "disable"], default="prefer")
+    s.add_argument("--encryption", choices=["prefer", "require", "disable"],
+                   help="(default: the desktop app's setting)")
     s.add_argument("--no-dht", action="store_true")
     s.add_argument("--no-utp", action="store_true")
     s.add_argument("--no-lsd", action="store_true", help="disable local peer discovery")
@@ -110,10 +112,24 @@ def cmd_list(state_dir: Path) -> int:
     return 0
 
 
+IN_USE = "avilys: Avilys is already running with {folder}. {advice}"
+
+
 def cmd_remove(state_dir: Path, prefix: str) -> int:
     if len(prefix) < 6:
         print("give at least 6 characters of the info-hash", file=sys.stderr)
         return 2
+    lock = StateLock(state_dir)
+    if not lock.acquire():  # it would write the torrent's resume file again
+        print(IN_USE.format(folder=state_dir, advice="Remove the torrent there, or quit it first."), file=sys.stderr)
+        return 1
+    try:
+        return _remove(state_dir, prefix)
+    finally:
+        lock.release()
+
+
+def _remove(state_dir: Path, prefix: str) -> int:
     keys = [k for k, _ in saved_torrents(state_dir) if k.startswith(prefix.lower())]
     if len(keys) != 1:
         print(f"{len(keys)} torrents match {prefix!r}; need exactly one", file=sys.stderr)
@@ -134,7 +150,10 @@ def all_done(engine: Engine, seed_ratio: float | None) -> bool:
             return False
         if seed_ratio is not None and not (st.flags & lt.torrent_flags.paused):
             return False  # still seeding towards the ratio
-    return True
+    # Finishing can start a move, and the on-finish command runs after it. The
+    # event that says so may have come in since the last pump().
+    engine.pump()
+    return not engine.is_moving()
 
 
 PROXY_FIELDS = ("proxy_type", "proxy_host", "proxy_port", "proxy_user", "proxy_password", "proxy_peers")
@@ -145,6 +164,18 @@ def _interrupt(*_):
 
 
 def cmd_start(args) -> int:
+    lock = StateLock(args.state_dir)
+    if not lock.acquire():
+        print(IN_USE.format(folder=args.state_dir, advice="Quit it first, or use another --state-dir."),
+              file=sys.stderr)
+        return 1
+    try:
+        return _start(args)
+    finally:
+        lock.release()
+
+
+def _start(args) -> int:
     saved = config.load(args.state_dir)
     cfg = Config(
         state_dir=args.state_dir,
@@ -160,7 +191,8 @@ def cmd_start(args) -> int:
         utp=not args.no_utp,
         lsd=not args.no_lsd,
         port_mapping=not args.no_port_mapping,
-        encryption=args.encryption,
+        encryption=args.encryption or saved.encryption,
+        anonymous=saved.anonymous,
         download_limit=args.max_down,
         upload_limit=args.max_up,
         seed_ratio=args.seed_ratio,

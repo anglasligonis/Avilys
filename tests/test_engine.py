@@ -6,13 +6,14 @@ from __future__ import annotations
 import errno
 import os
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import libtorrent as lt
 import pytest
 
 from avilys import engine as engine_mod
-from avilys.engine import UTP_SOCKET, Config, Engine, forget, saved_torrents
+from avilys.engine import UTP_SOCKET, Config, Engine, forget, is_stopped, parse_source, saved_torrents
 
 
 def make_torrent(src_dir: Path, out: Path, size: int = 3 * 1024 * 1024) -> Path:
@@ -331,13 +332,67 @@ def test_seeding_time_limit_stops_seeding(tmp_path):
     eng.shutdown()
 
 
+@pytest.mark.parametrize("limit", [{"seed_ratio": 0.0}, {"seed_hours": 1 / 3600}])
+def test_seeding_limits_apply_with_skipped_files(tmp_path, limit):
+    """libtorrent calls a torrent with skipped files "finished", never "seeding"."""
+    seeder, leecher, tfile = seeding_pair(tmp_path, files={"keep.bin": 1_000_000, "skip.bin": 1_000_000})
+    leecher.apply_config(replace(leecher.cfg, **limit))
+    atp = parse_source(str(tfile))
+    fs = atp.ti.files()
+    atp.file_priorities = [0 if "skip" in fs.file_path(i) else 4 for i in range(fs.num_files())]
+    key = leecher.add_params(atp)
+    wait_for(leecher, lambda: key in leecher.handles, others=[seeder])
+    h = leecher.handles[key]
+    h.connect_peer(("127.0.0.1", seeder.ses.listen_port()))
+
+    def stopped():
+        leecher.enforce_seeding_limits()
+        return is_stopped(h.status())
+
+    wait_for(leecher, stopped, others=[seeder])
+    st = h.status()
+    assert st.is_finished and not st.is_seeding  # it has the chosen file, not the whole torrent
+    leecher.shutdown()
+    seeder.shutdown()
+
+
+def test_seeding_limits_leave_a_file_choice_alone(tmp_path):
+    """With no files chosen yet a torrent counts as finished; stopping it then
+    would keep it from ever downloading."""
+    seeder, leecher, tfile = seeding_pair(tmp_path, files={"a.bin": 300_000, "b.bin": 300_000})
+    leecher.apply_config(replace(leecher.cfg, seed_ratio=0.0))
+    key = leecher.add_params(lt.parse_magnet_uri(lt.make_magnet_uri(lt.torrent_info(str(tfile)))), choose_files=True)
+    wait_for(leecher, lambda: key in leecher.handles, others=[seeder])
+    h = leecher.handles[key]
+    h.connect_peer(("127.0.0.1", seeder.ses.listen_port()))
+
+    def ready():
+        leecher.enforce_seeding_limits(leecher.statuses(cached=True))
+        return key in leecher.files_ready
+
+    wait_for(leecher, ready, others=[seeder])
+    leecher.enforce_seeding_limits()
+    assert not is_stopped(h.status())
+    leecher.choose_files(h, [4] * h.torrent_file().num_files())
+
+    def stopped():
+        leecher.enforce_seeding_limits(leecher.statuses(cached=True))
+        return is_stopped(h.status())
+
+    wait_for(leecher, stopped, others=[seeder])
+    assert h.status().is_seeding  # stopped only once it had everything
+    leecher.shutdown()
+    seeder.shutdown()
+
+
 def test_queue_limits_reach_libtorrent(tmp_path):
     eng = engine(tmp_path, "q", active_downloads=7, active_seeds=-1)
     s = eng.ses.get_settings()
     assert (s["active_downloads"], s["active_seeds"], s["active_limit"]) == (7, -1, -1)
 
 
-def test_watch_folder_adds_and_marks_files(tmp_path):
+def test_watch_folder_adds_and_marks_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "WATCH_SETTLE", 0.0)
     watch = tmp_path / "watch"
     watch.mkdir()
     (tmp_path / "src").mkdir()
@@ -347,6 +402,52 @@ def test_watch_folder_adds_and_marks_files(tmp_path):
     assert eng.scan_watch_dir() == ["payload.bin"]
     assert sorted(p.name for p in watch.iterdir()) == ["broken.torrent.invalid", "good.torrent.added"]
     assert eng.scan_watch_dir() == []  # each file is picked up once
+    wait_for(eng, lambda: eng.handles)
+    eng.shutdown()
+
+
+def test_watch_folder_waits_for_a_file_still_being_copied(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(engine_mod.time, "monotonic", lambda: clock[0])
+    watch = tmp_path / "watch"
+    watch.mkdir()
+    (tmp_path / "src").mkdir()
+    data = make_torrent(tmp_path / "src", tmp_path / "t.torrent", size=64 * 1024).read_bytes()
+    eng = engine(tmp_path, "w", watch_dir=watch)
+    target = watch / "slow.torrent"
+    for part in (data[:50], data[:100]):  # it grows: the wait starts over
+        target.write_bytes(part)
+        assert eng.scan_watch_dir() == []
+        clock[0] += engine_mod.WATCH_SETTLE - 1
+        assert eng.scan_watch_dir() == []
+        assert target.exists()
+    target.write_bytes(data)
+    assert eng.scan_watch_dir() == ["payload.bin"]
+    assert [p.name for p in watch.iterdir()] == ["slow.torrent.added"]
+
+    target.write_bytes(data[:100])  # this one never gets any further
+    eng.scan_watch_dir()
+    clock[0] += engine_mod.WATCH_SETTLE
+    assert eng.scan_watch_dir() == []
+    assert sorted(p.name for p in watch.iterdir()) == ["slow.torrent.added", "slow.torrent.invalid"]
+
+
+def test_watch_folder_keeps_a_torrent_whose_save_folder_is_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "WATCH_SETTLE", 0.0)
+    watch = tmp_path / "watch"
+    watch.mkdir()
+    (tmp_path / "src").mkdir()
+    make_torrent(tmp_path / "src", watch / "good.torrent", size=64 * 1024)
+    eng = engine(tmp_path, "w", watch_dir=watch)
+    good = eng.cfg
+    drive = tmp_path / "drive"
+    drive.write_text("a file, so no folder can be made in it")
+    eng.cfg = replace(good, save_path=drive / "downloads")
+    assert eng.scan_watch_dir() == eng.scan_watch_dir() == []
+    assert [p.name for p in watch.iterdir()] == ["good.torrent"]
+    assert sum("watch folder" in e for e in eng.events) == 1  # said once, not at every scan
+    eng.cfg = good  # the drive is back
+    assert eng.scan_watch_dir() == ["payload.bin"]
     wait_for(eng, lambda: eng.handles)
     eng.shutdown()
 
@@ -1257,6 +1358,77 @@ def test_a_failed_move_is_tried_again(tmp_path, monkeypatch):
     wait_for(eng, lambda: Path(h.status().save_path) == there)
     assert (there / "payload.bin").stat().st_size == 64 * 1024
     eng.shutdown()
+
+
+def delay_first_move(monkeypatch, seconds: float = 0.5) -> None:
+    """The first try at any move fails as if the file were locked for a moment."""
+    start = Engine._start_move
+
+    def slow_start(self, h, folder, attempt=1):
+        if attempt > 1:
+            return start(self, h, folder, attempt)
+        key = engine_mod.key_of(h)
+        self._moves[key] = (folder, attempt)
+        self._move_retries[key] = time.monotonic() + seconds
+
+    monkeypatch.setattr(Engine, "_start_move", slow_start)
+
+
+def test_quitting_waits_for_files_being_moved(tmp_path, monkeypatch):
+    """The resume file must say where the files went, or the next start
+    looks in the old folder and downloads everything again."""
+    data = tmp_path / "a" / "data"
+    data.mkdir(parents=True)
+    tfile = make_torrent(data, tmp_path / "t.torrent", size=64 * 1024)
+    eng = engine(tmp_path, "a")
+    eng.add(str(tfile), reuse_existing=True)
+    wait_for(eng, lambda: eng.handles and eng.statuses()[0].is_seeding)
+    delay_first_move(monkeypatch)
+    there = (tmp_path / "there").resolve()
+    (h,) = eng.handles.values()
+    eng.move(h, there)
+    assert eng._moves  # on its way
+    eng.shutdown()
+    assert (there / "payload.bin").stat().st_size == 64 * 1024
+    ((_, saved),) = saved_torrents(eng.cfg.state_dir)
+    assert Path(saved.save_path) == there
+
+
+def test_exit_when_done_waits_for_a_magnets_files_and_command(tmp_path, monkeypatch):
+    """A magnet's files leave their private folder when it finishes, and the
+    on-finish command runs after that: terminal mode must not quit before."""
+    import signal
+    import sys
+
+    from avilys import cli
+
+    seeder, leecher, tfile = seeding_pair(tmp_path, files={"a.bin": 300_000, "b.bin": 100_000})
+    leecher.shutdown()
+    delay_first_move(monkeypatch)
+    out, script = tmp_path / "ran.txt", tmp_path / "record.py"
+    script.write_text(f"import sys, pathlib\npathlib.Path({str(out)!r}).write_text(sys.argv[1])\n")
+    done, give_up = cli.all_done, time.monotonic() + 40
+
+    def all_done(*args):
+        assert time.monotonic() < give_up, "never done"
+        return done(*args)
+
+    monkeypatch.setattr(cli, "all_done", all_done)
+    state, save = tmp_path / "cli-state", tmp_path / "downloads"
+    magnet = lt.make_magnet_uri(lt.torrent_info(str(tfile))) + f"&x.pe=127.0.0.1:{seeder.ses.listen_port()}"
+    old = signal.getsignal(signal.SIGTERM)
+    try:
+        assert cli.main(["--state-dir", str(state), "start", magnet, "-d", str(save), "--port", "0",
+                         "--allow-local-network", "--no-dht", "--no-lsd", "--no-port-mapping", "--exit-when-done",
+                         "--on-finish", f'"{sys.executable}" "{script}" %F']) == 0
+    finally:
+        signal.signal(signal.SIGTERM, old)
+    assert (save / "pack" / "a.bin").stat().st_size == 300_000
+    ((_, saved),) = saved_torrents(state)
+    assert Path(saved.save_path) == save.resolve()
+    wait_for(seeder, lambda: out.exists() and out.read_text())
+    assert Path(out.read_text()) == save.resolve() / "pack"
+    seeder.shutdown()
 
 
 def test_a_move_that_keeps_failing_gives_up(tmp_path, monkeypatch):

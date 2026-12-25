@@ -267,7 +267,7 @@ class DetailPane(QTabWidget):
                                  + (" · " + tr("trying {n} more", n=trying) if trying else ""))
         f["Added"].setText(time.strftime("%Y-%m-%d %H:%M", time.localtime(st.added_time)) if st.added_time else "–")
         f["Active for"].setText(duration(st.active_duration))
-        f["Seeding for"].setText(duration(st.seeding_duration))
+        f["Seeding for"].setText(duration(st.finished_duration))
         f["Info-hash"].setText(str(st.info_hashes.get_best()))
         uri = lt.make_magnet_uri(h)
         if self.magnet.text() != uri:
