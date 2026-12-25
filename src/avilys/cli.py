@@ -11,8 +11,8 @@ from pathlib import Path
 
 import libtorrent as lt
 
-from . import __version__, config, display
-from .engine import Config, Engine, forget, saved_torrents
+from . import __version__, config, display, inbox
+from .engine import Config, Engine, forget, saved_complete, saved_torrents
 from .lock import StateLock
 
 
@@ -53,14 +53,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("start", help="add torrents/magnets (optional) and run until Ctrl+C")
     s.add_argument("sources", nargs="*", help="magnet links or .torrent files")
-    s.add_argument("-d", "--save-path", type=Path, default=Path.home() / "Downloads")
+    s.add_argument("-d", "--save-path", type=Path, help=f"(default: {Path.home() / 'Downloads'})".replace("%", "%%"))
     s.add_argument("-p", "--port", type=int, default=6881, help="listen port, TCP and UDP (default: %(default)s)")
     s.add_argument("--encryption", choices=["prefer", "require", "disable"],
                    help="(default: the desktop app's setting)")
-    s.add_argument("--no-dht", action="store_true")
-    s.add_argument("--no-utp", action="store_true")
-    s.add_argument("--no-lsd", action="store_true", help="disable local peer discovery")
-    s.add_argument("--no-port-mapping", action="store_true", help="disable UPnP / NAT-PMP")
+    for name, what in (("dht", "find peers without trackers"), ("utp", "µTP next to TCP"),
+                       ("lsd", "local peer discovery"), ("port-mapping", "UPnP / NAT-PMP")):
+        s.add_argument(f"--{name}", action=argparse.BooleanOptionalAction, default=None,
+                       help=f"{what} (default: the desktop app's setting)")
     s.add_argument("--allow-local-network", action="store_true",
                    help="allow trackers, peers and web seeds on local addresses")
     s.add_argument("--reuse-existing", action="store_true",
@@ -112,7 +112,11 @@ def cmd_list(state_dir: Path) -> int:
     return 0
 
 
-IN_USE = "avilys: Avilys is already running with {folder}. {advice}"
+IN_USE = "avilys: Avilys is already running with {folder}"
+
+
+def say(text: str) -> None:
+    print(display.terminal_text(text), file=sys.stderr)
 
 
 def cmd_remove(state_dir: Path, prefix: str) -> int:
@@ -120,27 +124,38 @@ def cmd_remove(state_dir: Path, prefix: str) -> int:
         print("give at least 6 characters of the info-hash", file=sys.stderr)
         return 2
     lock = StateLock(state_dir)
-    if not lock.acquire():  # it would write the torrent's resume file again
-        print(IN_USE.format(folder=state_dir, advice="Remove the torrent there, or quit it first."), file=sys.stderr)
-        return 1
+    ask = None if lock.acquire() else (lambda key: inbox.ask(state_dir, {"do": "remove", "key": key}))
     try:
-        return _remove(state_dir, prefix)
+        return _remove(state_dir, prefix, ask)
+    except inbox.NoAnswer:
+        if lock.acquire():  # it has just quit
+            return _remove(state_dir, prefix, None)
+        say(IN_USE.format(folder=state_dir) + ", and it didn't answer. Remove the torrent there, or quit it first.")
+        return 1
     finally:
         lock.release()
 
 
-def _remove(state_dir: Path, prefix: str) -> int:
+def _remove(state_dir: Path, prefix: str, ask) -> int:
+    """`ask`: has the Avilys that is running remove it; it would write the
+    torrent's resume file again. None if there is none."""
     keys = [k for k, _ in saved_torrents(state_dir) if k.startswith(prefix.lower())]
     if len(keys) != 1:
         print(f"{len(keys)} torrents match {prefix!r}; need exactly one", file=sys.stderr)
         return 1
-    forget(state_dir, keys[0])
+    if ask is None:
+        forget(state_dir, keys[0])
+    else:
+        reply = ask(keys[0])
+        if "error" in reply:
+            say(f"avilys: {reply['error']}")
+            return 1
     print(f"removed {keys[0]} (files left in place)")
     return 0
 
 
 def all_done(engine: Engine, seed_ratio: float | None) -> bool:
-    if engine.has_pending_file_choices():
+    if engine.has_pending_file_choices() or engine.is_adding():
         return False
     sts = engine.statuses()
     if not sts:
@@ -159,27 +174,101 @@ def all_done(engine: Engine, seed_ratio: float | None) -> bool:
 PROXY_FIELDS = ("proxy_type", "proxy_host", "proxy_port", "proxy_user", "proxy_password", "proxy_peers")
 
 
+SWITCHES = ("dht", "utp", "lsd", "port_mapping")
+
+
 def _interrupt(*_):
     raise KeyboardInterrupt
 
 
+# What `avilys start` can pass on to an Avilys that is already running. The other
+# options belong to a whole session, and that one has its own.
+PASSED_ON = ("command", "state_dir", "sources", "save_path", "reuse_existing", "exit_when_done", "interval")
+
+
+def session_options(args) -> list[str]:
+    """The options given that a running Avilys can't take over."""
+    default = vars(build_parser().parse_args(["start"]))
+    return [("--no-" if value is False else "--") + name.replace("_", "-")
+            for name, value in vars(args).items() if name not in PASSED_ON and value != default[name]]
+
+
 def cmd_start(args) -> int:
     lock = StateLock(args.state_dir)
-    if not lock.acquire():
-        print(IN_USE.format(folder=args.state_dir, advice="Quit it first, or use another --state-dir."),
-              file=sys.stderr)
-        return 1
     try:
+        if not lock.acquire():
+            in_use = IN_USE.format(folder=args.state_dir)
+            if not args.sources:
+                say(in_use + ". Quit it first, or use another --state-dir.")
+                return 1
+            options = session_options(args)
+            if options:
+                say(f"{in_use}, with its own settings, so it can't use {', '.join(options)}. "
+                    "Leave that out, quit it first, or use another --state-dir.")
+                return 1
+            try:
+                return hand_over(args)
+            except inbox.NoAnswer:
+                if not lock.acquire():
+                    say(in_use + ", and it didn't answer. Quit it first, or use another --state-dir.")
+                    return 1
+                # It has just quit: start here. What it did take is saved, and resumes.
+                args.sources = args.sources[args.handed_over:]
         return _start(args)
     finally:
         lock.release()
+
+
+def hand_over(args) -> int:
+    """Give the torrents to the Avilys that is running. Raises NoAnswer."""
+    keys = []
+    args.handed_over = 0
+    for src in args.sources:
+        source = src.strip()
+        if not source.startswith("magnet:"):  # it runs in another folder
+            source = str(Path(source).expanduser().resolve())
+        reply = inbox.ask(args.state_dir, {
+            "do": "add", "source": source, "reuse_existing": args.reuse_existing,
+            "save_path": str(args.save_path.expanduser().resolve()) if args.save_path else None})
+        if "error" in reply:
+            say(f"avilys: {reply['error']}")
+            return 2
+        args.handed_over += 1
+        keys.append(reply["key"])
+        print(display.terminal_text(f"added to the running Avilys: {reply['name']}  -> {reply['folder']}"), flush=True)
+    return wait_until_done(args.state_dir, keys, args.interval) if args.exit_when_done else 0
+
+
+def wait_until_done(state_dir: Path, keys: list[str], interval: float) -> int:
+    """For --exit-when-done: until the running Avilys has downloaded these."""
+    try:
+        for key in keys:
+            while True:
+                try:
+                    reply = inbox.ask(state_dir, {"do": "state", "key": key})
+                except inbox.NoAnswer:
+                    if saved_complete(state_dir, key):
+                        break  # it finished, and quit before we asked again
+                    say("avilys: the running Avilys quit, or stopped answering, before the download finished")
+                    return 1
+                if reply.get("error") or reply.get("problem"):
+                    say(f"avilys: {reply.get('error') or reply['problem']}")
+                    return 1
+                if reply["done"]:
+                    break
+                time.sleep(interval)
+    except KeyboardInterrupt:
+        say("\navilys: the download goes on in the running Avilys")
+        return 130
+    print("done")
+    return 0
 
 
 def _start(args) -> int:
     saved = config.load(args.state_dir)
     cfg = Config(
         state_dir=args.state_dir,
-        save_path=args.save_path.expanduser().resolve(),
+        save_path=(args.save_path or Path.home() / "Downloads").expanduser().resolve(),
         listen=f"0.0.0.0:{args.port},[::]:{args.port}",
         interface=saved.interface,
         allow_local_network=args.allow_local_network or saved.allow_local_network,
@@ -187,10 +276,7 @@ def _start(args) -> int:
         **(args.proxy or {k: getattr(saved, k) for k in PROXY_FIELDS}),
         on_finish=saved.on_finish if args.on_finish is None else args.on_finish,
         labels=saved.labels,
-        dht=not args.no_dht,
-        utp=not args.no_utp,
-        lsd=not args.no_lsd,
-        port_mapping=not args.no_port_mapping,
+        **{k: getattr(saved, k) if getattr(args, k) is None else getattr(args, k) for k in SWITCHES},
         encryption=args.encryption or saved.encryption,
         anonymous=saved.anonymous,
         download_limit=args.max_down,
@@ -215,6 +301,7 @@ def _start(args) -> int:
     try:
         while True:
             engine.pump(0.25)
+            engine.serve_requests()
             now = time.monotonic()
             engine.enforce_seed_ratio()
             if now - last_save > 60:  # periodic checkpoint
@@ -236,6 +323,8 @@ def _start(args) -> int:
     except KeyboardInterrupt:
         pass
     print("\nsaving state…", flush=True)
+    if engine.is_moving():
+        print("waiting for files that are being moved…", flush=True)
     engine.shutdown()
     print(display.render(engine.statuses(), []))
     return 0

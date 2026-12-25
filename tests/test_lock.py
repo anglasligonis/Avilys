@@ -9,7 +9,7 @@ import sys
 import pytest
 from test_engine import engine, make_torrent, wait_for
 
-from avilys import cli, lock
+from avilys import cli, inbox, lock
 from avilys.engine import saved_torrents
 from avilys.lock import StateLock
 
@@ -61,6 +61,7 @@ def test_terminal_commands_refuse_a_folder_in_use(tmp_path, monkeypatch, capsys)
     eng.shutdown()
     state = eng.cfg.state_dir
     monkeypatch.setattr(cli, "Engine", lambda cfg: pytest.fail("started a second engine"))
+    monkeypatch.setattr(inbox, "ANSWER_WITHIN", 0.3)  # nobody answers here (test_inbox.py: when someone does)
     running = StateLock(state)
     assert running.acquire()
     for command in (["start"], ["remove", key[:10]]):

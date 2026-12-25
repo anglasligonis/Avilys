@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import cast
 
 import libtorrent as lt
-from PySide6.QtCore import QByteArray, QLocale, QPointF, QSize, Qt, QTimer, QTranslator
+from PySide6.QtCore import QByteArray, QEventLoop, QLocale, QPointF, QSize, Qt, QTimer, QTranslator
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressDialog,
     QSizePolicy,
     QSplitter,
     QSystemTrayIcon,
@@ -416,6 +417,8 @@ class MainWindow(QMainWindow):
         if self._shut_down:
             return
         self.engine.pump()  # so what we show matches the latest events (e.g. why a torrent stopped)
+        if self.engine.serve_requests() and self.details.handle is not None and not self.details.handle.is_valid():
+            self.details.show_torrent(None)  # `avilys remove` removed the one shown
         statuses = self.engine.statuses(cached=True)
         self.engine.enforce_seed_ratio(statuses)  # what it stops shows as stopped next time
         self.engine.request_stats()
@@ -861,6 +864,8 @@ class MainWindow(QMainWindow):
 
     def accept_from_other_launch(self, sources: list[str]) -> None:
         """Links from a second launch (e.g. a magnet link clicked in a browser)."""
+        if self._shut_down:
+            return  # closing, and only waiting for files being moved
         self.show_window()
         self._report(self.add_sources(sources))
 
@@ -1062,10 +1067,26 @@ class MainWindow(QMainWindow):
         if self.tray is not None:
             self.tray.hide()
         QApplication.setOverrideCursor(Qt.WaitCursor)
+        self._moving_box: QProgressDialog | None = None
         try:
-            self.engine.shutdown()
+            self.engine.shutdown(on_move=self._show_moving)
         finally:
             QApplication.restoreOverrideCursor()
+            if self._moving_box is not None:
+                self._moving_box.close()
+
+    def _show_moving(self) -> None:
+        """Quitting waits for files being moved, for minutes if they go to
+        another drive: say so, and keep the window painted."""
+        if self._moving_box is None:
+            box = QProgressDialog(tr("Moving files. Avilys closes when they have arrived."), "", 0, 0)
+            box.setCancelButton(None)
+            box.setWindowTitle("Avilys")
+            box.setWindowIcon(app_icon())
+            box.setMinimumDuration(0)
+            box.show()
+            self._moving_box = box
+        QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
 
 
 def short_path(path: Path, limit: int = 26) -> str:

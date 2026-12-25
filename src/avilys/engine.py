@@ -16,7 +16,7 @@ import threading
 import time
 import zlib
 from collections import deque
-from collections.abc import Set
+from collections.abc import Callable, Set
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
@@ -24,7 +24,7 @@ from typing import Any
 
 import libtorrent as lt
 
-from . import __version__
+from . import __version__, inbox
 from .i18n import tr, trn
 
 # name -> (handshake policy, stream encryption level)
@@ -201,6 +201,10 @@ WATCH_SETTLE = 30.0
 
 # After this long connected to peers with none connecting to us, say so.
 UNREACHABLE_AFTER = 180.0
+
+
+# With every file, and with every file that isn't skipped
+SEEDING_STATES = (lt.torrent_status.states.seeding, lt.torrent_status.states.finished)
 
 
 def seconds(value) -> float:
@@ -866,6 +870,10 @@ class Engine:
             folder, attempt = move
             self._start_move(h, folder, attempt + 1)
 
+    def is_adding(self) -> bool:
+        """Are there torrents that libtorrent hasn't added yet? statuses() lacks them."""
+        return bool(self._adding)
+
     def is_moving(self) -> bool:
         """Are any files on their way to another folder, or waiting to be tried again?"""
         return bool(self._moves)
@@ -1299,7 +1307,7 @@ class Engine:
             return
         for st in self.statuses() if statuses is None else statuses:
             h = st.handle
-            if st.state not in (lt.torrent_status.states.finished, lt.torrent_status.states.seeding):
+            if st.state not in SEEDING_STATES:
                 continue
             if is_stopped(st) or str(st.info_hashes.get_best()) in self._file_choices:
                 continue  # with no files chosen yet, a torrent counts as finished too
@@ -1362,6 +1370,45 @@ class Engine:
             self.log(problem)
         self._watch_waiting[f] = (state, since, problem or told)
         return now - since
+
+    # -- requests from other commands (see inbox.py) -----------------------------
+    def serve_requests(self) -> int:
+        """Do what `avilys start` and `avilys remove` ask of the running Avilys."""
+        return inbox.serve(self.cfg.state_dir, self._answer)
+
+    def _answer(self, request: dict) -> dict:
+        what = request["do"]
+        if what == "add":
+            atp = parse_source(request["source"])
+            folder = Path(request["save_path"] or self.cfg.save_path)
+            name = params_name(atp)
+            key = self.add_params(atp, folder, reuse_existing=bool(request["reuse_existing"]))
+            self.log(tr("added by a command: {name}", name=name))
+            return {"key": key, "name": name, "folder": str(folder)}
+        key = request["key"]
+        h = self._find(key)
+        if what == "state" and h is None and key in self._adding:
+            return {"done": False, "problem": ""}
+        if h is None:
+            raise ValueError(tr("this torrent is no longer in the list"))
+        st = h.status()
+        if what == "remove":
+            self.remove(h)
+            self.log(tr("removed by a command: {name}", name=st.name))
+            return {"name": st.name}
+        if what == "state":
+            done = st.is_finished and st.state in SEEDING_STATES
+            if done:
+                self.pump()  # finishing can start a move: hear about it first
+                done = key_of(h) not in self._moves and key_of(h) not in self._file_choices
+            return {"done": done, "problem": self.error_text(st)}
+        raise ValueError(f"unknown request: {what}")
+
+    def _find(self, key: str) -> lt.torrent_handle | None:
+        """A torrent by its key, or by the v1 info-hash its magnet link had."""
+        if key in self.handles:
+            return self.handles[key]
+        return next((h for h in self.handles.values() if h.is_valid() and str(h.info_hashes().v1) == key), None)
 
     # -- per-torrent actions --------------------------------------------------
     def move(self, h: lt.torrent_handle, folder: Path) -> None:
@@ -1582,15 +1629,21 @@ class Engine:
             out.append(st)
         return out
 
-    def shutdown(self, timeout: float = 10.0) -> None:
-        """Pause, flush resume data for every torrent, save DHT state. Files
-        being moved get the time to arrive: their resume file says where they
-        are only once they have."""
+    def shutdown(self, timeout: float = 10.0, on_move: Callable[[], None] = lambda: None) -> None:
+        """Pause, flush resume data for every torrent, save DHT state.
+
+        Files being moved get all the time they need, however long that is: the
+        resume file says where they are only once they have arrived, and
+        libtorrent wouldn't let the process end before that anyway. Meanwhile
+        on_move() is called several times a second. The timeout is for the rest."""
         self.ses.pause()
         self.save_all()
         deadline = time.monotonic() + timeout
-        while (self._pending_saves > 0 or self.is_moving()) and time.monotonic() < deadline:
-            self.pump(0.5)
+        while self.is_moving() or (self._pending_saves > 0 and time.monotonic() < deadline):
+            if self.is_moving():
+                on_move()
+                deadline = time.monotonic() + timeout
+            self.pump(0.1)
         # The 2.0 Python bindings have no session_state(); save_state() writes
         # the same bencoded layout that read_session_params() loads.
         state = self.ses.save_state(lt.save_state_flags_t.save_dht_state)
@@ -1606,6 +1659,14 @@ def saved_torrents(state_dir: Path) -> list[tuple[str, lt.add_torrent_params]]:
         except Exception:
             continue
     return out
+
+
+def saved_complete(state_dir: Path, key: str) -> bool:
+    """Was this torrent complete when it was last saved?"""
+    for saved, atp in saved_torrents(state_dir):
+        if atp.ti is not None and key in (saved, str(atp.ti.info_hashes().v1)):
+            return len(atp.have_pieces) == atp.ti.num_pieces() and all(atp.have_pieces)
+    return False
 
 
 def forget(state_dir: Path, prefix: str) -> list[str]:

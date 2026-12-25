@@ -1388,7 +1388,9 @@ def test_quitting_waits_for_files_being_moved(tmp_path, monkeypatch):
     (h,) = eng.handles.values()
     eng.move(h, there)
     assert eng._moves  # on its way
-    eng.shutdown()
+    waited = []
+    eng.shutdown(timeout=0.01, on_move=lambda: waited.append(1))  # the timeout isn't for moves
+    assert waited and not eng.is_moving()
     assert (there / "payload.bin").stat().st_size == 64 * 1024
     ((_, saved),) = saved_torrents(eng.cfg.state_dir)
     assert Path(saved.save_path) == there
@@ -1429,6 +1431,24 @@ def test_exit_when_done_waits_for_a_magnets_files_and_command(tmp_path, monkeypa
     wait_for(seeder, lambda: out.exists() and out.read_text())
     assert Path(out.read_text()) == save.resolve() / "pack"
     seeder.shutdown()
+
+
+def test_exit_when_done_waits_for_torrents_still_being_added(tmp_path):
+    """With an older, finished torrent in the list, a new one that libtorrent
+    hasn't added yet must not be overlooked: terminal mode would quit at once."""
+    from avilys import cli
+
+    data = tmp_path / "a" / "data"
+    data.mkdir(parents=True)
+    eng = engine(tmp_path, "a")
+    eng.add(str(make_torrent(data, tmp_path / "old.torrent", size=64 * 1024)), reuse_existing=True)
+    wait_for(eng, lambda: eng.handles and eng.statuses()[0].is_seeding)
+    assert cli.all_done(eng, None)
+    eng.add("magnet:?xt=urn:btih:" + "1" * 40)
+    assert not cli.all_done(eng, None)
+    wait_for(eng, lambda: len(eng.handles) == 2)
+    assert not cli.all_done(eng, None)
+    eng.shutdown()
 
 
 def test_a_move_that_keeps_failing_gives_up(tmp_path, monkeypatch):

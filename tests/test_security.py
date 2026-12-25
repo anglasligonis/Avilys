@@ -261,6 +261,25 @@ def test_cli_honors_saved_anonymous_mode_and_encryption(tmp_path, monkeypatch, a
     assert used[0].encryption == encryption
 
 
+@pytest.mark.parametrize("name, field", [
+    ("dht", "dht"), ("utp", "utp"), ("lsd", "lsd"), ("port-mapping", "port_mapping")])
+def test_cli_honors_what_is_switched_off_in_the_window(tmp_path, monkeypatch, name, field):
+    state = tmp_path / "state"
+    used = []
+
+    def capture(cfg):
+        used.append(getattr(cfg, field))
+        raise SystemExit
+
+    monkeypatch.setattr(cli, "Engine", capture)
+    for saved in (True, False):
+        config.save(Config(state_dir=state, save_path=tmp_path / "data", **{field: saved}))
+        for option in ([], [f"--{name}"], [f"--no-{name}"]):
+            with pytest.raises(SystemExit):
+                cli.main(["--state-dir", str(state), "start", *option])
+    assert used == [True, True, False, False, True, False]  # an option wins over the saved setting
+
+
 def test_terminal_escapes_magnet_name_and_events(tmp_path, capsys):
     eng = engine(tmp_path, "terminal")
     raw = "\x1b[31mtest\x9b31m"
