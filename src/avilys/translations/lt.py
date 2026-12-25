@@ -61,6 +61,9 @@ STRINGS = {
     "metadata received: {name}": "gauti metaduomenys: {name}",
     "finished, now seeding: {name}": "baigta, dabar skleidžiama: {name}",
     "seeded for {hours} h, stopped: {name}": "skleista {hours} val., sustabdyta: {name}",
+    "added by a command: {name}": "pridėta komanda: {name}",
+    "removed by a command: {name}": "pašalinta komanda: {name}",
+    "this torrent is no longer in the list": "šio torento sąraše nebėra",
     "watch folder: {error}": "stebimas aplankas: {error}",
     "watch folder: can't rename {name}: {error}": "stebimas aplankas: nepavyko pervadinti {name}: {error}",
     "resumed {n} torrents": ["tęsiamas {n} torentas", "tęsiami {n} torentai", "tęsiama {n} torentų"],
@@ -189,6 +192,10 @@ STRINGS = {
     "For the selected torrents. The overall limits still apply.":
         "Pasirinktiems torentams. Bendrosios ribos taip pat galioja.",
     "Couldn't add": "Nepavyko pridėti",
+    "Moving files. Avilys closes when they have arrived.":
+        "Perkeliami failai. Avilys užsivers, kai jie bus perkelti.",
+    "Avilys is already running, perhaps in a terminal. Quit it there first, then open this window again.":
+        "Avilys jau veikia, galbūt terminale. Pirmiausia užverkite jį ten, tada vėl atidarykite šį langą.",
     "Torrent files": "Torentų failai",
     "reachable": "pasiekiamas",
     "Other peers can connect to you.": "Kiti siuntėjai gali prie jūsų prisijungti.",

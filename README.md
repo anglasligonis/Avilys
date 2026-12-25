@@ -91,7 +91,8 @@ avilys-gui                    # or: avilys gui
   folder**. Enable this only when you trust the torrent and intend to let it
   write there.
 - **Watch folder:** `.torrent` files that land in a chosen folder are added
-  automatically.
+  automatically. One that can't be read is renamed `.invalid` once it hasn't
+  changed for 30 seconds, so a slow copy isn't mistaken for a broken file.
 - **Labels:** right-click a torrent → **Label** to give it one, or make a new
   label there. A label can have its own save folder: new torrents with it go
   there, and labelling a torrent moves its files there. Once there is a label,
@@ -213,14 +214,26 @@ file is damaged, Avilys uses its backup; if both are, it renames them
 `*.corrupt`, says which torrents couldn't be restored, and starts anyway.
 
 Terminal mode uses the network adapter, IP blocklist, local-network
-preference, proxy, labels and on-finish command saved in that state folder. Use `--allow-local-network` to permit
-local addresses for a run, or `--reuse-existing` to add torrents directly to
+preference, proxy, encryption, anonymous mode, DHT, µTP, local peer discovery,
+port mapping, labels and on-finish command saved in that state folder. Use
+`--allow-local-network` to permit local addresses for a run, or `--reuse-existing` to add torrents directly to
 the selected folder when you intend to let them write to existing files.
 Open the desktop app to confirm a pending magnet file selection. This includes
 unresolved magnets saved by older versions that did not record the choice.
 
+Only one Avilys, window or terminal, runs on a state folder at a time. While
+one does, `avilys start` hands it the magnet links and `.torrent` files and
+exits; with `--exit-when-done` it waits until they are downloaded. They go to
+the folder given with `-d`, or else to the running Avilys's save folder, and no
+add dialog appears. `avilys remove` works too. The running Avilys keeps its own
+settings, so options such as `--proxy` or `--seed-ratio` are refused then. For
+separate settings, give a second one its own `--state-dir` and `--port`.
+
+Quitting waits for files that are being moved to another folder.
+
 Run `avilys start --help` to see every option, including `--port`,
-`--no-dht`, `--no-utp`, `--no-lsd`, `--no-port-mapping` and `--max-down`.
+`--max-down`, and `--dht`, `--utp`, `--lsd` and `--port-mapping`, each with a
+`--no-` form.
 
 ## Layout
 
@@ -231,6 +244,8 @@ Run `avilys start --help` to see every option, including `--port`,
 | `src/avilys/cli.py` | argument parsing and the main loop |
 | `src/avilys/config.py` | settings saved between runs (used by the GUI) |
 | `src/avilys/i18n.py`, `src/avilys/translations/lt.py` | translations: `tr("text")` in the code, Lithuanian in `lt.py` |
+| `src/avilys/lock.py` | lets only one Avilys at a time use a state folder |
+| `src/avilys/inbox.py` | how `avilys start` and `avilys remove` reach the Avilys that is running |
 | `src/avilys/power.py` | keeps the computer awake while downloading |
 | `src/avilys/gui/` | the Qt window: `app.py` (window), `models.py` (table), `details.py` (tabs), `widgets.py` (graph, pieces, flags), `dialogs.py` (settings), `add_dialog.py`, `theme.py`, `single.py` (one window at a time), `autostart.py` (start with the system) |
 | `src/avilys/geoip.py` | peer IP to country, with the monthly database refresh |

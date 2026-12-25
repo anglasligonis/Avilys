@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import cast
 
 import libtorrent as lt
-from PySide6.QtCore import QByteArray, QLocale, QPointF, QSize, Qt, QTimer, QTranslator
+from PySide6.QtCore import QByteArray, QEventLoop, QLocale, QPointF, QSize, Qt, QTimer, QTranslator
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressDialog,
     QSizePolicy,
     QSplitter,
     QSystemTrayIcon,
@@ -58,6 +59,7 @@ from .. import __version__, config, display, i18n
 from ..engine import Config, Engine, already_added, has_error, key_of, parse_source
 from ..geoip import GeoIP
 from ..i18n import N_, qt_text, tr, trn
+from ..lock import StateLock
 from ..power import SleepBlocker
 from ..update import RELEASES_PAGE, Release, is_newer
 from . import autostart, files, theme
@@ -87,6 +89,7 @@ ENCRYPTION_STATUS = {"prefer": N_("Encryption: preferred"), "require": N_("Encry
 
 LABEL_FILTER_ROLE = Qt.UserRole + 10  # a label row's label: None = all, "" = none
 
+LOCK_WAIT = 3.0  # seconds to wait for another Avilys on the same state folder to finish
 WINDOW_FILE = "window.json"  # size, position, column widths and sort order
 
 
@@ -414,6 +417,8 @@ class MainWindow(QMainWindow):
         if self._shut_down:
             return
         self.engine.pump()  # so what we show matches the latest events (e.g. why a torrent stopped)
+        if self.engine.serve_requests() and self.details.handle is not None and not self.details.handle.is_valid():
+            self.details.show_torrent(None)  # `avilys remove` removed the one shown
         statuses = self.engine.statuses(cached=True)
         self.engine.enforce_seed_ratio(statuses)  # what it stops shows as stopped next time
         self.engine.request_stats()
@@ -859,6 +864,8 @@ class MainWindow(QMainWindow):
 
     def accept_from_other_launch(self, sources: list[str]) -> None:
         """Links from a second launch (e.g. a magnet link clicked in a browser)."""
+        if self._shut_down:
+            return  # closing, and only waiting for files being moved
         self.show_window()
         self._report(self.add_sources(sources))
 
@@ -1060,10 +1067,26 @@ class MainWindow(QMainWindow):
         if self.tray is not None:
             self.tray.hide()
         QApplication.setOverrideCursor(Qt.WaitCursor)
+        self._moving_box: QProgressDialog | None = None
         try:
-            self.engine.shutdown()
+            self.engine.shutdown(on_move=self._show_moving)
         finally:
             QApplication.restoreOverrideCursor()
+            if self._moving_box is not None:
+                self._moving_box.close()
+
+    def _show_moving(self) -> None:
+        """Quitting waits for files being moved, for minutes if they go to
+        another drive: say so, and keep the window painted."""
+        if self._moving_box is None:
+            box = QProgressDialog(tr("Moving files. Avilys closes when they have arrived."), "", 0, 0)
+            box.setCancelButton(None)
+            box.setWindowTitle("Avilys")
+            box.setWindowIcon(app_icon())
+            box.setMinimumDuration(0)
+            box.show()
+            self._moving_box = box
+        QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
 
 
 def short_path(path: Path, limit: int = 26) -> str:
@@ -1141,13 +1164,33 @@ def install_language(app: QApplication, choice: str) -> str:
 def run(state_dir: Path | None = None, sources: list[str] | None = None, minimized: bool = False) -> int:
     """minimized: start in the tray (used when Avilys starts with the system)."""
     from ..cli import default_state_dir
-    from .single import InstanceServer, send_to_running, server_name
+    from .single import send_to_running, server_name
 
     cfg = config.load(state_dir or default_state_dir())
     app = make_app(theme_choice=cfg.theme, language=cfg.language)
     name = server_name(cfg.state_dir)
     if send_to_running(name, sources or []):
         return 0  # the open window takes the links
+    lock = StateLock(cfg.state_dir)
+    deadline = time.monotonic() + LOCK_WAIT
+    while not lock.acquire():
+        # Another window that is just opening or closing, or terminal mode
+        if time.monotonic() >= deadline:
+            QMessageBox.warning(None, "Avilys", tr(
+                "Avilys is already running, perhaps in a terminal. Quit it there first, then open this window again."))
+            return 1
+        time.sleep(0.2)
+        if send_to_running(name, sources or []):
+            return 0
+    try:
+        return _run_window(app, cfg, name, sources or [], minimized)
+    finally:
+        lock.release()
+
+
+def _run_window(app: QApplication, cfg: Config, name: str, sources: list[str], minimized: bool) -> int:
+    from .single import InstanceServer
+
     win = MainWindow(cfg)
     server = InstanceServer(name, win)
     server.received.connect(win.accept_from_other_launch)
@@ -1155,7 +1198,7 @@ def run(state_dir: Path | None = None, sources: list[str] | None = None, minimiz
         win.show()
     elif win.tray is None:
         win.showMinimized()  # no tray to hide in
-    win._report(win.add_sources(sources or []))
+    win._report(win.add_sources(sources))
     code = app.exec()
     win.shutdown()  # covers quitting from the tray or the session ending
     return code

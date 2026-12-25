@@ -244,6 +244,42 @@ def test_cli_honors_saved_network_adapter(tmp_path, monkeypatch):
     assert used[0]["outgoing_interfaces"] == "vpn-device"
 
 
+@pytest.mark.parametrize("args, encryption", [([], "require"), (["--encryption", "disable"], "disable")])
+def test_cli_honors_saved_anonymous_mode_and_encryption(tmp_path, monkeypatch, args, encryption):
+    settings = Config(state_dir=tmp_path / "state", save_path=tmp_path / "data", anonymous=True, encryption="require")
+    config.save(settings)
+    used = []
+
+    def capture(cfg):
+        used.append(cfg)
+        raise SystemExit
+
+    monkeypatch.setattr(cli, "Engine", capture)
+    with pytest.raises(SystemExit):
+        cli.main(["--state-dir", str(settings.state_dir), "start", *args])
+    assert used[0].anonymous and build_settings(used[0])["anonymous_mode"]
+    assert used[0].encryption == encryption
+
+
+@pytest.mark.parametrize("name, field", [
+    ("dht", "dht"), ("utp", "utp"), ("lsd", "lsd"), ("port-mapping", "port_mapping")])
+def test_cli_honors_what_is_switched_off_in_the_window(tmp_path, monkeypatch, name, field):
+    state = tmp_path / "state"
+    used = []
+
+    def capture(cfg):
+        used.append(getattr(cfg, field))
+        raise SystemExit
+
+    monkeypatch.setattr(cli, "Engine", capture)
+    for saved in (True, False):
+        config.save(Config(state_dir=state, save_path=tmp_path / "data", **{field: saved}))
+        for option in ([], [f"--{name}"], [f"--no-{name}"]):
+            with pytest.raises(SystemExit):
+                cli.main(["--state-dir", str(state), "start", *option])
+    assert used == [True, True, False, False, True, False]  # an option wins over the saved setting
+
+
 def test_terminal_escapes_magnet_name_and_events(tmp_path, capsys):
     eng = engine(tmp_path, "terminal")
     raw = "\x1b[31mtest\x9b31m"
